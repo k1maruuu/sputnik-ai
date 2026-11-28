@@ -1,0 +1,109 @@
+from uuid import uuid4
+from datetime import datetime, date, timezone
+from sqlalchemy import BigInteger, String, Text, ForeignKey, DateTime, Date, Integer, Boolean, JSON, UniqueConstraint, Index
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+def now(): return datetime.now(timezone.utc)
+class Base(DeclarativeBase): pass
+class Family(Base):
+    __tablename__ = 'families'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    city: Mapped[str] = mapped_column(String(100))
+    timezone: Mapped[str] = mapped_column(String(64))
+class User(Base):
+    __tablename__ = 'users'
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    public_id: Mapped[str] = mapped_column(String(32), unique=True, default=lambda: uuid4().hex)
+    family_id: Mapped[int] = mapped_column(ForeignKey('families.id'), index=True)
+    role: Mapped[str] = mapped_column(String(10))
+    name: Mapped[str] = mapped_column(String(80))
+    grade: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    voice_reply: Mapped[bool] = mapped_column(Boolean, default=False)
+class ParentChildLink(Base):
+    __tablename__ = 'parent_child_links'
+    parent_id: Mapped[int] = mapped_column(ForeignKey('users.id'), primary_key=True)
+    child_id: Mapped[int] = mapped_column(ForeignKey('users.id'), primary_key=True)
+class Invite(Base):
+    __tablename__ = 'invites'
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    family_id: Mapped[int] = mapped_column(ForeignKey('families.id'))
+    role: Mapped[str] = mapped_column(String(10))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used: Mapped[bool] = mapped_column(Boolean, default=False)
+class Event(Base):
+    __tablename__ = 'events'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    family_id: Mapped[int] = mapped_column(ForeignKey('families.id'), index=True)
+    child_id: Mapped[int | None] = mapped_column(ForeignKey('users.id'), nullable=True)
+    creator_id: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    calendar: Mapped[str] = mapped_column(String(10))
+    title: Mapped[str] = mapped_column(String(200))
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    cancelled: Mapped[bool] = mapped_column(Boolean, default=False)
+class Task(Base):
+    __tablename__ = 'tasks'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    family_id: Mapped[int] = mapped_column(ForeignKey('families.id'), index=True)
+    creator_id: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    child_id: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    description: Mapped[str] = mapped_column(String(400))
+    start_date: Mapped[date] = mapped_column(Date)
+    recurrence: Mapped[str] = mapped_column(String(20), default='once')
+    weekdays: Mapped[list] = mapped_column(JSON, default=list)
+    local_time: Mapped[str] = mapped_column(String(5))
+    reminder_minutes: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+class TaskOccurrence(Base):
+    __tablename__ = 'task_occurrences'
+    __table_args__ = (UniqueConstraint('task_id','day'),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey('tasks.id'), index=True)
+    day: Mapped[date] = mapped_column(Date)
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(20), default='active')
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+class ShoppingItem(Base):
+    __tablename__ = 'shopping_items'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    family_id: Mapped[int] = mapped_column(ForeignKey('families.id'), index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    purchased: Mapped[bool] = mapped_column(Boolean, default=False)
+class HomeworkSession(Base):
+    __tablename__ = 'homework_sessions'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    child_id: Mapped[int] = mapped_column(ForeignKey('users.id'), index=True)
+    topic: Mapped[str] = mapped_column(String(200))
+    questions: Mapped[list] = mapped_column(JSON)
+    answers: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    result: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+class Notification(Base):
+    __tablename__ = 'notifications'
+    __table_args__ = (Index('ix_notifications_pending','sent_at','due_at'),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    recipient_id: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    text: Mapped[str] = mapped_column(Text)
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    dedupe_key: Mapped[str | None] = mapped_column(String(160), unique=True, nullable=True)
+class EventChange(Base):
+    __tablename__ = 'event_changes'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey('events.id'))
+    requester_id: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    action: Mapped[str] = mapped_column(String(10))
+    new_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default='pending')
+class ReminderRule(Base):
+    __tablename__ = 'reminder_rules'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey('users.id'), index=True)
+    title: Mapped[str] = mapped_column(String(400))
+    start_date: Mapped[date] = mapped_column(Date)
+    local_time: Mapped[str] = mapped_column(String(5))
+    recurrence: Mapped[str] = mapped_column(String(20))
+    weekdays: Mapped[list] = mapped_column(JSON, default=list)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)

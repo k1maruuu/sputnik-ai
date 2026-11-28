@@ -1,0 +1,3 @@
+# Instructions for coding agents
+
+Read README.md, docs/ARCHITECTURE.md, docs/TASKS.md before changes. Preserve module boundaries and async IO. Never commit or request real BOT_TOKEN or TEAM_KEY. Never use real minor data for tests. Keep all DB writes behind role + ownership checks; never trust actor ID from LLM. New tools must have typed schema, explicit roles and service-level checks. All external API failures must be surfaced truthfully. Add tests for each change. Use Alembic migrations for schema changes, do not rewrite 0001 once deployed. Keep task scopes small; avoid unrelated refactors. Do not claim live testing unless run. Update JURY_GUIDE when behaviors change.

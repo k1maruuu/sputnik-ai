@@ -1,0 +1,50 @@
+# Secrets (provided at runtime via Compose)
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/secrets
+
+# Git and local tooling
+.git
+.github
+.gitignore
+**/.idea
+**/.vscode
+**/.DS_Store
+**/Thumbs.db
+**/.envrc
+
+# Python caches and local environments
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/.venv
+**/venv
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.tox
+**/.nox
+**/.coverage*
+**/htmlcov
+**/coverage.xml
+**/build
+**/dist
+**/*.egg-info
+
+# Local data and logs
+**/*.log
+**/logs
+**/data
+**/uploads
+**/*.sqlite
+**/*.sqlite3
+**/*.db
+
+# Development-only files
+tests
+docs
+*.zip

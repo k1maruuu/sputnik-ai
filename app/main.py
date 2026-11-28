@@ -1,0 +1,35 @@
+import asyncio, logging
+from aiogram import Bot, Dispatcher
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from redis.asyncio import Redis
+import uvicorn
+from app.config import Settings
+from app.db import create_db
+from app.integrations.llm import LLM
+from app.integrations.rag import Rag
+from app.integrations.diary import MockDiaryProvider,DisabledDiaryProvider
+from app.domain.tutor import Tutor
+from app.agent.tools import Registry
+from app.agent.graph import Agent
+from app.bot.handlers import build_router
+from app.scheduler import tick
+from app.api import create_api
+
+async def main():
+    settings=Settings()
+    if not settings.bot_token.get_secret_value() or not settings.team_key.get_secret_value(): raise SystemExit('Set BOT_TOKEN and TEAM_KEY in .env')
+    engine,sessions=create_db(settings); redis=Redis.from_url(settings.redis_url,decode_responses=True)
+    llm=LLM(settings); rag=Rag(llm); registry=Registry(MockDiaryProvider() if settings.demo_mode else DisabledDiaryProvider(),Tutor(llm,rag)); agent=Agent(llm,registry,sessions)
+    bot=Bot(settings.bot_token.get_secret_value()); dp=Dispatcher(); dp.include_router(build_router(settings,sessions,agent,llm,rag,redis))
+    scheduler=AsyncIOScheduler(timezone='UTC'); scheduler.add_job(tick,'interval',seconds=15,args=[sessions,bot],max_instances=1,coalesce=True); scheduler.start()
+    server=uvicorn.Server(uvicorn.Config(create_api(sessions,redis),host='0.0.0.0',port=8000,log_level='warning',access_log=False)); server.capture_signals=lambda: __import__('contextlib').nullcontext()
+    api_task=asyncio.create_task(server.serve())
+    try:
+        await bot.delete_webhook(drop_pending_updates=False)
+        await dp.start_polling(bot,close_bot_session=False,allowed_updates=dp.resolve_used_update_types())
+    finally:
+        scheduler.shutdown(wait=False); server.should_exit=True; await api_task; await bot.session.close(); await llm.client.close(); await redis.aclose(); await engine.dispose()
+
+if __name__=='__main__':
+    logging.basicConfig(level=logging.WARNING)
+    asyncio.run(main())
