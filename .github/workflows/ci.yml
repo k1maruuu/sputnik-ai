@@ -12,3 +12,7 @@ jobs:
       - run: poetry run pytest -q
       - run: poetry run python -m compileall -q app
       - run: poetry run alembic upgrade head --sql > /tmp/migration.sql
+      - name: Build Docker image and check ffmpeg
+        run: |
+          docker build --tag zaychik:ci .
+          docker run --rm zaychik:ci ffmpeg -version

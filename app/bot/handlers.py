@@ -4,121 +4,159 @@ from zoneinfo import ZoneInfo
 from aiogram import Router, F
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile
+from aiogram.types import Message, BufferedInputFile
+from aiogram.utils.formatting import Bold, Code, Text, as_list
 from sqlalchemy import select
-from app.domain.models import User,Family,Task,Event
+from app.bot import views
+from app.domain.models import User,Family,Task
 from app.domain.services import Accounts,Services,DomainError,require
 from app.integrations.weather import weather
 
-HELP='''🐰 Я Зайчик! Пишите или отправляйте голосовые сообщения.
-/today — расписание и погода
-/schedule — неделя
-/tasks — поручения
-/done ID — выполнить
-/shopping — покупки
-/homework тема — помощь с уроками
-/weather — прогноз
-/reports — отчеты (родитель)
-/children — список детей с ID
-/invite — пригласить школьника
-/invite_parent — пригласить родителя
-/join КОД КЛАСС — вступить (класс 1–11 для школьника)
-/confirm ID комментарий — подтвердить
-/approve ID или /reject ID — решение по календарю
-/voice — включить/выключить озвучивание
-/forget — очистить контекст диалога
-Родитель может загрузить PDF учебника.'''
-KEYBOARD=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='/today'),KeyboardButton(text='/tasks')],[KeyboardButton(text='/shopping'),KeyboardButton(text='/homework')],[KeyboardButton(text='/schedule'),KeyboardButton(text='/weather')]],resize_keyboard=True)
+MESSAGE_LIMIT = 3800
 
-def args(m): return (m.text or '').partition(' ')[2].strip()
-def display(data):
-    if not data: return 'Пока ничего нет.'
-    if isinstance(data,list):
-        return '\n'.join(' • '+ ' | '.join(f'{k}: {v}' for k,v in x.items()) for x in data)
-    if isinstance(data,dict):
-        if 'tasks' in data and 'homework' in data: return 'Поручения:\n'+display(data['tasks'])+'\nУчебные сессии:\n'+display(data['homework'])
-        return '\n'.join(f'{k}: {v}' for k,v in data.items())
-    return str(data)
+
+def args(m):
+    text = m.text or ''
+    return text.partition(' ')[2].strip() if text.startswith('/') else ''
+
 
 async def answer(m,text):
-    for i in range(0,len(text),3800): await m.answer(text[i:i+3800])
+    for i in range(0,len(text),MESSAGE_LIMIT): await m.answer(text[i:i+MESSAGE_LIMIT])
+
+
+async def send_screen(m, blocks):
+    page = []
+    size = 0
+    for block in blocks:
+        text, _ = block.render()
+        if page and size + 2 + len(text) > MESSAGE_LIMIT:
+            await m.answer(**as_list(*page, sep='\n\n').as_kwargs())
+            page = []
+            size = 0
+        if len(text) > MESSAGE_LIMIT:
+            await answer(m, text)
+        else:
+            size += len(text) + (2 if page else 0)
+            page.append(block)
+    if page:
+        await m.answer(**as_list(*page, sep='\n\n').as_kwargs())
 
 def build_router(settings,sessions,agent,llm,rag,redis):
     r=Router(); r.message.filter(F.chat.type==ChatType.PRIVATE)
     async def account(m,s):
         u=await s.get(User,m.from_user.id); require(u,'Сначала /start или /join КОД КЛАСС.'); f=await s.get(Family,u.family_id); return u,f
-    async def execute(m,fn):
+    async def execute(m, fn, screen=None):
         try:
             async with sessions.begin() as s:
                 u,f=await account(m,s); result=await fn(Services(s,u,f))
-            if result is not None: await answer(m,display(result))
+            if screen is not None:
+                await send_screen(m, screen(result))
+            elif result is not None:
+                await answer(m, result)
         except DomainError as e: await m.answer(str(e))
         except (ValueError,TypeError): await m.answer('Проверьте формат команды. /help')
         except Exception: await m.answer('Сервис временно недоступен. Попробуйте еще раз.')
     @r.message(CommandStart())
     async def start(m:Message):
         async with sessions() as s: u=await s.get(User,m.from_user.id)
-        if u: await m.answer('🐰 Привет! Чем помочь?',reply_markup=KEYBOARD)
-        else: await m.answer('🐰 Зайчик — семейный помощник. Родитель: /register_parent. Школьник: попросите родителя создать приглашение и отправьте /join КОД КЛАСС. Не присылайте адреса и личные документы.')
+        if u:
+            screen = Text(Bold('🐰 Зайчик'), '\nВыберите раздел, напишите вопрос или отправьте голосовое.')
+            await m.answer(**screen.as_kwargs(), reply_markup=views.main_keyboard(u.role))
+        else:
+            await m.answer(**views.WELCOME.as_kwargs(), reply_markup=views.START_KEYBOARD)
+
+    @r.message(F.text == views.HAVE_CODE)
+    async def join_help(m: Message):
+        await m.answer(**views.JOIN_HELP.as_kwargs())
+
     @r.message(Command('register_parent'))
+    @r.message(F.text == views.REGISTER)
     async def register(m:Message):
         try:
             async with sessions.begin() as s: await Accounts(s).register_parent(m.from_user.id,m.from_user.first_name,settings.default_city,settings.timezone)
-            await m.answer('Семья создана. /invite — код для школьника.',reply_markup=KEYBOARD)
+            screen = Text(Bold('🐰 Семья создана'), '\n\nПригласите школьника командой /invite.')
+            await m.answer(**screen.as_kwargs(), reply_markup=views.main_keyboard('parent'))
         except DomainError as e: await m.answer(str(e))
     @r.message(Command('invite','invite_parent'))
     async def invite(m:Message):
         try:
             role='parent' if (m.text or '').split()[0].split('@')[0]=='/invite_parent' else 'child'
             async with sessions.begin() as s: token=await Accounts(s).invite(m.from_user.id,role)
-            await m.answer(f'Код действует 30 минут. Передайте только члену семьи:\n/join {token}'+(' 6' if role=='child' else ''))
+            command = f'/join {token} 6' if role == 'child' else f'/join {token}'
+            screen = Text(Bold('🔑 Приглашение в семью'), '\nДействует 30 минут. Передайте только члену семьи.',
+                          '\n\n', Code(command), '\nУкажите класс школьника вместо 6.' if role == 'child' else '')
+            await m.answer(**screen.as_kwargs())
         except DomainError as e: await m.answer(str(e))
     @r.message(Command('join'))
     async def join(m:Message):
         try:
             parts=args(m).split(); require(1<=len(parts)<=2,'Используйте /join КОД КЛАСС.'); grade=int(parts[1]) if len(parts)==2 else None; require(grade is None or 1<=grade<=11,'Класс от 1 до 11.')
             async with sessions.begin() as s: role=await Accounts(s).join(m.from_user.id,m.from_user.first_name,parts[0],grade)
-            await m.answer(f'Вы присоединились к семье. Роль: {role}.',reply_markup=KEYBOARD)
+            screen = Text(Bold('🐰 Вы в семье'), '\nРоль — ', views.ROLE_NAMES[role], '.')
+            await m.answer(**screen.as_kwargs(), reply_markup=views.main_keyboard(role))
         except (ValueError,DomainError) as e: await m.answer(str(e))
     @r.message(Command('help'))
-    async def help_cmd(m:Message): await m.answer(HELP)
+    @r.message(F.text == views.HELP)
+    async def help_cmd(m: Message):
+        await m.answer(**views.HELP_SCREEN.as_kwargs())
+
     @r.message(Command('children'))
-    async def children(m:Message): await execute(m,lambda svc:svc.children())
+    async def children(m: Message):
+        await execute(m, lambda svc: svc.children(), views.children_screen)
+
     @r.message(Command('tasks'))
-    async def tasks(m:Message): await execute(m,lambda svc:svc.tasks(args(m) or None))
+    @r.message(F.text == views.TASKS)
+    async def tasks(m: Message):
+        await execute(m, lambda svc: svc.tasks(args(m) or None), views.tasks_screen)
+
     @r.message(Command('shopping'))
-    async def shopping(m:Message): await execute(m,lambda svc:svc.shopping())
+    @r.message(F.text == views.SHOPPING)
+    async def shopping(m: Message):
+        await execute(m, lambda svc: svc.shopping(), views.shopping_screen)
+
     @r.message(Command('done'))
     async def done(m:Message):
-        if args(m).isdigit(): await execute(m,lambda svc:svc.done(int(args(m))))
+        if args(m).isdigit(): await execute(m,lambda svc:svc.done(int(args(m))), views.action_screen)
         elif args(m): await talk(m,'Отметить выполненным поручение: '+args(m))
-        else: await execute(m,lambda svc:svc.tasks())
+        else: await execute(m,lambda svc:svc.tasks(), views.tasks_screen)
     @r.message(Command('confirm'))
     async def confirm(m:Message):
         ident,_,comment=args(m).partition(' ')
-        await execute(m,lambda svc:svc.confirm(int(ident),comment))
+        await execute(m,lambda svc:svc.confirm(int(ident),comment), views.action_screen)
     @r.message(Command('approve','reject'))
-    async def approve(m:Message): await execute(m,lambda svc:svc.approve(int(args(m)),(m.text or '').split()[0].split('@')[0]=='/approve'))
+    async def approve(m:Message): await execute(m,lambda svc:svc.approve(int(args(m)),(m.text or '').split()[0].split('@')[0]=='/approve'), views.action_screen)
     @r.message(Command('reports'))
-    async def reports(m:Message): await execute(m,lambda svc:svc.reports(args(m) or None))
+    @r.message(F.text == views.REPORTS)
+    async def reports(m: Message):
+        await execute(m, lambda svc: svc.reports(args(m) or None), views.reports_screen)
+
     @r.message(Command('schedule'))
+    @r.message(F.text == views.SCHEDULE)
     async def schedule(m:Message):
         async def get(svc):
             events=await svc.events(svc.today.isoformat(),7)
             for i in range(7): events.extend(await agent.registry.diary.schedule(svc.today+timedelta(days=i)))
             return sorted(events,key=lambda e:e['time'][:16])
-        await execute(m,get)
+        await execute(m,get, views.schedule_screen)
     @r.message(Command('weather'))
-    async def weather_cmd(m:Message): await execute(m,lambda svc:weather(svc.f.city,svc.today.isoformat()))
+    @r.message(F.text == views.WEATHER)
+    async def weather_cmd(m: Message):
+        await execute(m, lambda svc: weather(svc.f.city, svc.today.isoformat()), views.weather_screen)
+
     @r.message(Command('today'))
+    @r.message(F.text == views.TODAY)
     async def today(m:Message):
         async def get(svc):
-            events=await svc.events(svc.today.isoformat())
-            events.extend(await agent.registry.diary.schedule(svc.today)); events.sort(key=lambda e:e['time'][:16])
-            try: forecast=display(await weather(svc.f.city,svc.today.isoformat()))
-            except Exception: forecast='Погода временно недоступна.'
-            return 'Расписание:\n'+display(events)+'\nПогода:\n'+forecast
-        await execute(m,get)
+            day = svc.today
+            events = await svc.events(day.isoformat())
+            events.extend(await agent.registry.diary.schedule(day))
+            events.sort(key=lambda event: event['time'][:16])
+            try:
+                forecast = await weather(svc.f.city, day.isoformat())
+            except Exception:
+                forecast = None
+            return day, events, forecast
+        await execute(m, get, views.today_screen)
     @r.message(Command('voice'))
     async def voice_setting(m:Message):
         async def toggle(svc): svc.u.voice_reply=not svc.u.voice_reply; return 'Озвучивание '+('включено' if svc.u.voice_reply else 'выключено')
@@ -157,9 +195,10 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось завершить запрос. Если он изменял данные, проверьте их перед повтором. /help')
     @r.message(Command('homework'))
+    @r.message(F.text == views.HOMEWORK)
     async def homework(m:Message):
         if args(m): await talk(m,'Помоги разобраться в теме: '+args(m))
-        else: await m.answer('Напиши тему, например: /homework обыкновенные дроби')
+        else: await m.answer(**views.HOMEWORK_SCREEN.as_kwargs())
     @r.message(F.voice)
     async def voice(m:Message):
         try:
