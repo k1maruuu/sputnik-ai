@@ -6,10 +6,13 @@ from sqlalchemy import select, or_, and_
 from sqlalchemy.dialects.postgresql import insert
 from app.domain.models import *
 
-class DomainError(Exception): pass
+class DomainError(Exception):
+    def __init__(self, message, code='error'):
+        super().__init__(message)
+        self.code=code
 
-def require(ok, message='Нет доступа к этому действию.'):
-    if not ok: raise DomainError(message)
+def require(ok, message='Нет доступа к этому действию.', code=None):
+    if not ok: raise DomainError(message,code or ('forbidden' if message=='Нет доступа к этому действию.' else 'error'))
 
 def local_dt(value, tz):
     try:
@@ -32,6 +35,15 @@ async def materialize(s, task, family, day):
     oid = (await s.execute(insert(TaskOccurrence).values(task_id=task.id,day=day,due_at=due,status='active').on_conflict_do_nothing(index_elements=['task_id','day']).returning(TaskOccurrence.id))).scalar_one_or_none()
     if oid and task.reminder_minutes and due > now():
         await enqueue(s,task.child_id,f'🐰 Поручение #{oid}: {task.description}',max(now(),due-timedelta(minutes=task.reminder_minutes)),f'task:{oid}')
+
+async def finish_event_change(s,c,status):
+    c.status=status
+    labels={'approved':'подтвержден','rejected':'отклонен','expired':'истек','stale':'устарел'}
+    await enqueue(s,c.requester_id,f'Запрос №{c.id}: {labels[status]}.',key=f'event-change-result:{c.id}')
+    rows=(await s.scalars(select(DialogFlow).where(DialogFlow.event_change_id==c.id,DialogFlow.status=='CONFIRMATION_REQUIRED').with_for_update())).all()
+    for row in rows:
+        row.status='COMPLETED' if status=='approved' else 'FAILED'; row.active=False
+        row.updated_at=now(); row.revision+=1; row.payload={**row.payload,'decision':status}
 
 class Accounts:
     def __init__(self,s): self.s=s
@@ -72,7 +84,7 @@ class Services:
             require(child_id is None or str(child_id)==self.u.public_id); return self.u.id
         children=await self.children()
         if child_id is None:
-            require(len(children)==1,'Выберите школьника из списка детей.'); child_id=children[0]['id']
+            require(len(children)==1,'Выберите школьника из списка детей.','clarification_required'); child_id=children[0]['id']
         require(str(child_id) in [x['id'] for x in children]); return await self.s.scalar(select(User.id).where(User.public_id==child_id,User.family_id==self.f.id))
     async def parents(self):
         return (await self.s.scalars(select(ParentChildLink.parent_id).where(ParentChildLink.child_id==self.u.id))).all()
@@ -91,7 +103,7 @@ class Services:
         return {'task_id':t.id,'description':t.description}
     async def occurrence(self,oid):
         row=(await self.s.execute(select(TaskOccurrence,Task).join(Task).where(TaskOccurrence.id==oid,Task.family_id==self.f.id).with_for_update(of=TaskOccurrence))).first()
-        require(row is not None,'Задание не найдено.'); o,t=row; await self.target((await self.s.get(User,t.child_id)).public_id); return o,t
+        require(row is not None,'Задание не найдено.','not_found'); o,t=row; await self.target((await self.s.get(User,t.child_id)).public_id); return o,t
     async def done(self,oid):
         self.child(); o,t=await self.occurrence(oid); require(t.active and o.day<=self.today,'Задание недоступно.')
         if o.status=='done' or o.status=='confirmed': return {'id':oid,'status':o.status}
@@ -107,7 +119,7 @@ class Services:
     async def skip(self,oid):
         self.parent(); o,t=await self.occurrence(oid); require(o.status=='active'); o.status='skipped'; return {'id':oid,'status':o.status}
     async def cancel_task(self,task_id):
-        self.parent(); t=await self.s.get(Task,task_id); require(t and t.family_id==self.f.id); await self.target((await self.s.get(User,t.child_id)).public_id); t.active=False; return {'task_id':task_id,'active':False}
+        self.parent(); t=await self.s.get(Task,task_id,with_for_update=True); require(t and t.family_id==self.f.id); await self.target((await self.s.get(User,t.child_id)).public_id); t.active=False; return {'task_id':task_id,'active':False}
     async def change_recurrence(self,task_id,recurrence,weekdays=None):
         self.parent(); t=await self.s.get(Task,task_id,with_for_update=True); require(t and t.family_id==self.f.id); await self.target((await self.s.get(User,t.child_id)).public_id)
         require(t.active and recurrence in ('daily','weekly','weekdays')); require(recurrence!='weekdays' or (weekdays and all(0<=d<=6 for d in weekdays)))
@@ -122,7 +134,7 @@ class Services:
     async def add_item(self,title):
         x=ShoppingItem(family_id=self.f.id,title=title[:200]); self.s.add(x); await self.s.flush(); return {'id':x.id,'title':x.title}
     async def change_item(self,item_id,action):
-        x=await self.s.get(ShoppingItem,item_id,with_for_update=True); require(x and x.family_id==self.f.id,'Позиция не найдена.'); require(action in ('buy','delete'))
+        x=await self.s.get(ShoppingItem,item_id,with_for_update=True); require(x and x.family_id==self.f.id,'Позиция не найдена.','not_found'); require(action in ('buy','delete'))
         if action=='delete': await self.s.delete(x)
         elif not x.purchased:
             x.purchased=True
@@ -144,27 +156,55 @@ class Services:
         require(calendar in ('school','family')); dt=local_dt(starts_at,self.f.timezone); require(dt>now(),'Время уже прошло.')
         e=Event(family_id=self.f.id,creator_id=self.u.id,child_id=await self.target(child_id) if calendar=='school' else None,calendar=calendar,title=title[:200],starts_at=dt)
         self.s.add(e); await self.s.flush(); return {'id':e.id,'title':e.title,'time':dt.astimezone(ZoneInfo(self.f.timezone)).isoformat()}
-    async def event_change(self,event_id,action,new_time=None):
-        e=await self.s.get(Event,event_id,with_for_update=True); require(e and e.family_id==self.f.id and not e.cancelled,'Событие не найдено.'); require(action in ('move','cancel'))
+    async def calendar_target(self,event_id):
+        e=await self.s.get(Event,event_id,with_for_update=True); require(e and e.family_id==self.f.id and not e.cancelled,'Событие не найдено.','not_found')
         if e.child_id: await self.target((await self.s.get(User,e.child_id)).public_id)
+        return e
+    async def event_change(self,event_id,action,new_time=None,*,approval_hours=24):
+        e=await self.calendar_target(event_id); require(action in ('move','cancel'))
         dt=local_dt(new_time,self.f.timezone) if action=='move' else None
-        require(dt is None or dt>now(),'Время уже прошло.')
+        require(e.starts_at>now() and (dt is None or dt>now()),'Время уже прошло.','conflict')
         creator=await self.s.get(User,e.creator_id)
         if creator.role=='parent' and creator.id!=self.u.id:
-            c=EventChange(event_id=e.id,requester_id=self.u.id,action=action,new_time=dt); self.s.add(c); await self.s.flush()
-            await enqueue(self.s,creator.id,f'Запрос на {action} события «{e.title}». /approve {c.id} или /reject {c.id}')
-            return {'pending_approval':c.id}
+            # Reuse an identical live request rather than send duplicate notifications.
+            q=select(EventChange).where(EventChange.event_id==e.id,EventChange.requester_id==self.u.id,
+                EventChange.action==action,EventChange.new_time==dt,EventChange.status=='pending',
+                EventChange.expected_version==e.version,EventChange.expires_at>now())
+            c=await self.s.scalar(q.limit(1))
+            if c is None:
+                c=EventChange(event_id=e.id,requester_id=self.u.id,action=action,new_time=dt,
+                    expected_version=e.version,expires_at=now()+timedelta(hours=approval_hours)); self.s.add(c); await self.s.flush()
+                before=e.starts_at.astimezone(ZoneInfo(self.f.timezone)).strftime('%d.%m %H:%M')
+                after=dt.astimezone(ZoneInfo(self.f.timezone)).strftime('%d.%m %H:%M') if dt else 'отмена'
+                await enqueue(self.s,creator.id,f'Запрос №{c.id}: «{e.title}»\nБыло: {before}\nБудет: {after}\n/approve {c.id} или /reject {c.id}',key=f'event-change:{c.id}')
+            return {'pending_approval':c.id,'title':e.title,'expires_at':c.expires_at.isoformat()}
         if action=='cancel': e.cancelled=True
         else: e.starts_at=dt
+        e.version+=1
         return {'id':event_id,'action':action}
     async def approve(self,change_id,accept=True):
-        self.parent(); c=await self.s.get(EventChange,change_id,with_for_update=True); require(c and c.status=='pending'); e=await self.s.get(Event,c.event_id,with_for_update=True); require(e and e.family_id==self.f.id and e.creator_id==self.u.id)
-        if accept:
-            require(not e.cancelled and (c.action!='move' or c.new_time>now()),'Запрос устарел.')
+        self.parent()
+        # Lock event before change (same order as creation); re-read after locking.
+        first=await self.s.get(EventChange,change_id); require(first,'Запрос не найден.','not_found')
+        e=await self.s.get(Event,first.event_id,with_for_update=True)
+        require(e and e.family_id==self.f.id and e.creator_id==self.u.id)
+        c=await self.s.get(EventChange,change_id,with_for_update=True,populate_existing=True)
+        if c.status!='pending': return {'id':change_id,'status':c.status,'already_decided':True}
+        requester=await self.s.get(User,c.requester_id)
+        linked=True
+        if requester and e.child_id:
+            if requester.role=='child': linked=requester.id==e.child_id
+            elif requester.role=='parent': linked=bool(await self.s.get(ParentChildLink,(requester.id,e.child_id)))
+            else: linked=False
+        if c.expires_at<=now(): status='expired'
+        elif not linked or not requester or requester.family_id!=self.f.id or e.cancelled or e.version!=c.expected_version or e.starts_at<=now() or (c.action=='move' and (not c.new_time or c.new_time<=now())): status='stale'
+        elif not accept: status='rejected'
+        else:
             if c.action=='cancel': e.cancelled=True
             else: e.starts_at=c.new_time
-        c.status='approved' if accept else 'rejected'; await enqueue(self.s,c.requester_id,f'Запрос #{c.id}: {c.status}')
-        return {'id':change_id,'status':c.status}
+            e.version+=1; status='approved'
+        await finish_event_change(self.s,c,status)
+        return {'id':change_id,'status':status}
     async def remind(self,title,when):
         due=local_dt(when,self.f.timezone); require(due>now(),'Время уже прошло.'); await enqueue(self.s,self.u.id,'⏰ '+title[:400],due); return {'scheduled':due.astimezone(ZoneInfo(self.f.timezone)).isoformat()}
     async def recurring_reminder(self,title,day,clock,recurrence='daily',weekdays=None):
@@ -176,7 +216,7 @@ class Services:
         rows=(await self.s.scalars(select(ReminderRule).where(ReminderRule.user_id==self.u.id,ReminderRule.active.is_(True)))).all()
         return [{'id':r.id,'title':r.title,'time':r.local_time,'recurrence':r.recurrence} for r in rows]
     async def cancel_reminder(self,rule_id):
-        r=await self.s.get(ReminderRule,rule_id,with_for_update=True); require(r and r.user_id==self.u.id,'Напоминание не найдено.'); r.active=False
+        r=await self.s.get(ReminderRule,rule_id,with_for_update=True); require(r and r.user_id==self.u.id,'Напоминание не найдено.','not_found'); r.active=False
         return {'id':rule_id,'active':False}
     async def city(self,city):
         self.parent(); self.f.city=city[:100]; return {'city':self.f.city}

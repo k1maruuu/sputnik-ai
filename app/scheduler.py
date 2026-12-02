@@ -1,7 +1,7 @@
 from datetime import datetime,timedelta,time,timezone
 from zoneinfo import ZoneInfo
 from sqlalchemy import select, and_, or_
-from app.domain.models import Family,Task,TaskOccurrence,Event,Notification,User,ReminderRule,now
+from app.domain.models import Family,Task,TaskOccurrence,Event,EventChange,Notification,User,ReminderRule,now
 from app.domain.services import materialize,enqueue,matches
 
 async def tick(sessions,bot):
@@ -35,5 +35,17 @@ async def tick(sessions,bot):
             if n.dedupe_key and n.dedupe_key.startswith('rule:'):
                 rule=await s.get(ReminderRule,int(n.dedupe_key.split(':')[1]));
                 if not rule or not rule.active: n.sent_at=now(); continue
-            try: await bot.send_message(n.recipient_id,n.text[:3900]); n.sent_at=now()
+            markup=None
+            if n.dedupe_key and n.dedupe_key.startswith('event-change:'):
+                c=await s.get(EventChange,int(n.dedupe_key.split(':')[1]))
+                if not c or c.status!='pending' or c.expires_at<=now(): n.sent_at=now(); continue
+                e=await s.get(Event,c.event_id)
+                if not e or e.cancelled or e.version!=c.expected_version or e.starts_at<=now() or e.creator_id!=n.recipient_id:
+                    n.sent_at=now(); continue
+                from app.bot.keyboards import approval_keyboard
+                markup=approval_keyboard(c.id)
+            try:
+                if markup: await bot.send_message(n.recipient_id,n.text[:3900],reply_markup=markup)
+                else: await bot.send_message(n.recipient_id,n.text[:3900])
+                n.sent_at=now()
             except Exception: n.attempts+=1; n.due_at=now()+timedelta(seconds=min(300,15*2**n.attempts))

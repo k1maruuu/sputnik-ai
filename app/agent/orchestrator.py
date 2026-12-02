@@ -38,9 +38,14 @@ def can_parallel(names):
 
 def render(name, data):
     label=LABELS.get(name,name)
+    if isinstance(data,dict) and (data.get('flow_status') or name=='dialog_action'):
+        return data.get('message','Ожидается ответ пользователя.')
     if isinstance(data,dict) and 'error' in data: return f'Не выполнено или не подтверждено ({name}): {data["error"]}'
     if isinstance(data,dict) and 'pending_approval' in data:
         return f'Запрос на согласование №{data["pending_approval"]} создан. Само событие пока не изменено.'
+    if name=='approve_calendar_change' and isinstance(data,dict):
+        labels={'approved':'согласован','rejected':'отклонен','expired':'истек','stale':'устарел'}
+        return f'Запрос №{data.get("id")}: {labels.get(data.get("status"),data.get("status"))}.'
     if name=='explain_homework_topic' and isinstance(data,dict):
         questions='\n'.join(f'{i}. {q}' for i,q in enumerate(data.get('questions',[]),1))
         sources='\n'.join(f'{x["title"]}, стр. {x["page"]}' for x in data.get('sources',[]))

@@ -4,10 +4,12 @@ from zoneinfo import ZoneInfo
 from aiogram import Router, F
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, BufferedInputFile
+from aiogram.types import Message, BufferedInputFile, CallbackQuery
 from aiogram.utils.formatting import Bold, Code, Text, as_list
 from sqlalchemy import select
 from app.bot import views
+from app.bot.keyboards import flow_keyboard, resume_keyboard, parse_flow_callback
+from app.agent.state import prompt as flow_prompt
 from app.domain.models import User,Family,Task
 from app.domain.services import Accounts,Services,DomainError,require
 from app.integrations.weather import weather
@@ -20,8 +22,10 @@ def args(m):
     return text.partition(' ')[2].strip() if text.startswith('/') else ''
 
 
-async def answer(m,text):
-    for i in range(0,len(text),MESSAGE_LIMIT): await m.answer(text[i:i+MESSAGE_LIMIT])
+async def answer(m,text,markup=None):
+    for i in range(0,len(text),MESSAGE_LIMIT):
+        if markup is not None and i+MESSAGE_LIMIT>=len(text): await m.answer(text[i:i+MESSAGE_LIMIT],reply_markup=markup)
+        else: await m.answer(text[i:i+MESSAGE_LIMIT])
 
 
 async def send_screen(m, blocks):
@@ -45,7 +49,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     r=Router(); r.message.filter(F.chat.type==ChatType.PRIVATE)
     async def account(m,s):
         u=await s.get(User,m.from_user.id); require(u,'Сначала /start или /join КОД КЛАСС.'); f=await s.get(Family,u.family_id); return u,f
-    async def execute(m, fn, screen=None):
+    async def execute(m, fn, screen=None, clarify=None):
         try:
             async with sessions.begin() as s:
                 u,f=await account(m,s); result=await fn(Services(s,u,f))
@@ -53,7 +57,9 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 await send_screen(m, screen(result))
             elif result is not None:
                 await answer(m, result)
-        except DomainError as e: await m.answer(str(e))
+        except DomainError as e:
+            if clarify and e.code=='clarification_required': await talk(m,'Выберите школьника.',direct_tool=clarify)
+            else: await m.answer(str(e))
         except (ValueError,TypeError): await m.answer('Проверьте формат команды. /help')
         except Exception: await m.answer('Сервис временно недоступен. Попробуйте еще раз.')
     @r.message(CommandStart())
@@ -107,7 +113,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     @r.message(Command('tasks'))
     @r.message(F.text == views.TASKS)
     async def tasks(m: Message):
-        await execute(m, lambda svc: svc.tasks(args(m) or None), views.tasks_screen)
+        await execute(m, lambda svc: svc.tasks(args(m) or None), views.tasks_screen, clarify=("get_tasks",{}))
 
     @r.message(Command('shopping'))
     @r.message(F.text == views.SHOPPING)
@@ -118,7 +124,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     async def done(m:Message):
         if args(m).isdigit(): await execute(m,lambda svc:svc.done(int(args(m))), views.action_screen)
         elif args(m): await talk(m,'Отметить выполненным поручение: '+args(m))
-        else: await execute(m,lambda svc:svc.tasks(), views.tasks_screen)
+        else: await talk(m,"Выберите поручение.",direct_tool=("mark_task_done",{}))
     @r.message(Command('confirm'))
     async def confirm(m:Message):
         ident,_,comment=args(m).partition(' ')
@@ -128,7 +134,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     @r.message(Command('reports'))
     @r.message(F.text == views.REPORTS)
     async def reports(m: Message):
-        await execute(m, lambda svc: svc.reports(args(m) or None), views.reports_screen)
+        await execute(m, lambda svc: svc.reports(args(m) or None), views.reports_screen, clarify=("get_reports",{}))
 
     @r.message(Command('schedule'))
     @r.message(F.text == views.SCHEDULE)
@@ -163,7 +169,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         await execute(m,toggle)
     @r.message(Command('forget'))
     async def forget(m:Message):
-        await redis.delete(f'chat:{m.from_user.id}'); await m.answer('Контекст диалога очищен. Семейные данные и отчеты сохранены.')
+        await talk(m,'/forget'); await redis.delete(f'chat:{m.from_user.id}')
     @r.message(Command('demo'))
     async def demo(m:Message):
         async def seed(svc):
@@ -176,20 +182,32 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             await svc.create_event('Демо: математика',dt.isoformat(),'school',str(cid)); await svc.create_event('Демо: семейная прогулка',(dt+timedelta(hours=2)).isoformat())
             return 'Демо заполнено. /today, /tasks, /shopping.'
         await execute(m,seed)
-    async def talk(m,text):
+    async def send_agent_result(m,u,result,show_suspended=False):
+        row=await agent.flows.active(u)
+        await answer(m,result,flow_keyboard(row) if row and flow_prompt(row) in result else None)
+        if show_suspended:
+            rows=await agent.flows.suspended(u)
+            if rows: await m.answer('Отложенные сценарии:',reply_markup=resume_keyboard(rows))
+
+    async def talk(m,text,*,direct_tool=None):
         if not text.strip(): await m.answer('Не удалось распознать запрос.'); return
         if len(text)>4000: await m.answer('Запрос слишком длинный (максимум 4000 символов).'); return
         key=f'chat:{m.from_user.id}'
         try:
             async with sessions() as s: u,f=await account(m,s)
-            # Prevent overlapping tool loops by the same Telegram user, even across callbacks.
             async with redis.lock(f'lock:{m.from_user.id}',timeout=settings.agent_timeout+60,blocking_timeout=1):
                 history=json.loads(await redis.get(key) or '[]')
-                result=await agent.run(u,f,text,history,request_id=f"telegram:{m.chat.id}:{m.message_id}")
-                history=(history+[{'role':'user','content':text},{'role':'assistant','content':result}])[-8:]
-                await redis.set(key,json.dumps(history,ensure_ascii=False),ex=86400)
-            await answer(m,result)
-            if u.voice_reply:
+                result=await agent.run(u,f,text,history,request_id=f"telegram:{m.chat.id}:{m.message_id}",direct_tool=direct_tool)
+                row=await agent.flows.active(u)
+                waiting=bool(row and flow_prompt(row) in result) or 'Ожидается решение родителя.' in result
+                if waiting or text.startswith(('/new','/pause','/cancel','/forget')):
+                    # Incomplete intent lives in PostgreSQL, never resurrect it from Redis history.
+                    await redis.delete(key)
+                elif not text.startswith('/'):
+                    history=(history+[{'role':'user','content':text},{'role':'assistant','content':result}])[-8:]
+                    await redis.set(key,json.dumps(history,ensure_ascii=False),ex=86400)
+                await send_agent_result(m,u,result,show_suspended=text=='/resume')
+            if u.voice_reply and not text.startswith('/') and direct_tool is None:
                 try:
                     if await llm.budget_mode() in ('critical','exhausted','unknown'):
                         await m.answer('Озвучивание временно отключено для экономии квоты.'); return
@@ -197,6 +215,44 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 except Exception: await m.answer('Озвучивание временно недоступно.')
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось завершить запрос. Если он изменял данные, проверьте их перед повтором. /help')
+
+    @r.message(Command('resume','pause','cancel','new'))
+    async def dialog_command(m:Message):
+        command=(m.text or '').split()[0].split('@')[0]
+        await talk(m,command+(' '+args(m) if args(m) else ''))
+
+    @r.callback_query(F.data.startswith('f:'))
+    async def flow_callback(c:CallbackQuery):
+        if not isinstance(c.message,Message) or c.message.chat.type!=ChatType.PRIVATE or c.message.chat.id!=c.from_user.id:
+            await c.answer('Недоступно.',show_alert=True); return
+        try: action=parse_flow_callback(c.data)
+        except ValueError: await c.answer('Кнопка устарела.',show_alert=True); return
+        await c.answer()
+        try:
+            async with sessions() as s: u,f=await account(c,s)
+            async with redis.lock(f'lock:{u.id}',timeout=settings.agent_timeout+60,blocking_timeout=1):
+                result=await agent.run(u,f,'',[],request_id=f'telegram-callback:{c.id}',action=action)
+                # State revision/ownership prevents a second execution even from a new callback ID.
+                await send_agent_result(c.message,u,result)
+        except DomainError as e: await c.message.answer(str(e))
+        except Exception: await c.message.answer('Не удалось обработать выбор. /resume')
+
+    @r.callback_query(F.data.startswith('ec:'))
+    async def approval_callback(c:CallbackQuery):
+        if not isinstance(c.message,Message) or c.message.chat.type!=ChatType.PRIVATE or c.message.chat.id!=c.from_user.id:
+            await c.answer('Недоступно.',show_alert=True); return
+        import re
+        match=re.fullmatch(r'ec:(\d{1,18}):(yes|no)',c.data or '')
+        if not match: await c.answer('Кнопка устарела.',show_alert=True); return
+        await c.answer()
+        try:
+            async with sessions.begin() as s:
+                u,f=await account(c,s); result=await Services(s,u,f).approve(int(match[1]),match[2]=='yes')
+            await send_screen(c.message,views.action_screen(result))
+            try: await c.message.edit_reply_markup(reply_markup=None)
+            except Exception: pass
+        except DomainError as e: await c.message.answer(str(e))
+        except Exception: await c.message.answer('Не удалось проверить согласование. Повторите позже.')
     @r.message(Command('homework'))
     @r.message(F.text == views.HOMEWORK)
     async def homework(m:Message):

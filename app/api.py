@@ -8,7 +8,9 @@ def create_api(sessions,redis):
     @app.get('/health/ready')
     async def ready():
         try:
-            async with sessions() as s: await s.execute(text('SELECT 1 FROM agent_requests LIMIT 1'))
+            async with sessions() as s:
+                await s.execute(text('SELECT 1 FROM agent_requests LIMIT 1'))
+                await s.execute(text('SELECT 1 FROM dialog_flows LIMIT 1'))
             await redis.ping()
         except Exception: raise HTTPException(503,'not ready')
         return {'status':'ready'}

@@ -63,6 +63,7 @@ HELP_SCREEN = Text(
     '\n\n', Bold('Родителю'), '\n/invite — пригласить школьника\n/invite_parent — пригласить родителя\n',
     '/children — список школьников\n/reports — отчёты\n/confirm ID комментарий — подтвердить поручение\n',
     '/approve ID или /reject ID — ответить на запрос по календарю\nДля учебника отправьте PDF.',
+    '\n\n', Bold('Незавершенные действия'), '\n/resume — продолжить · /pause — отложить\n/cancel — отменить · /new запрос — начать новый',
     '\n\n', Bold('Настройки'), '\n/voice — озвучивание\n/forget — очистить контекст диалога',
 )
 HOMEWORK_SCREEN = Text(
@@ -160,8 +161,9 @@ def action_screen(result):
     labels = {
         'done': '✅ Поручение выполнено', 'confirmed': '✅ Поручение подтверждено',
         'approved': '✅ Запрос одобрен', 'rejected': 'Запрос отклонён',
+        'expired': 'Срок согласования истёк', 'stale': 'Запрос устарел', 'pending': 'Ожидается согласование',
     }
-    return [Text(Bold(labels[result['status']]), '\n', Italic(f"№{result['id']}"))]
+    return [Text(Bold(labels.get(result['status'],result['status'])), '\n', Italic(f"№{result['id']}"))]
 
 
 def reports_screen(report):

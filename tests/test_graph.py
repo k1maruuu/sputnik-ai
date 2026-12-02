@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from app.agent.graph import Agent
+from app.agent.tools import TOOLS
 from app.config import Settings
 from app.integrations.llm import Message, LLMError
 
@@ -26,6 +27,9 @@ def setup(role='parent',verified=True):
     async def mutate(s,rid,name,args,execute):
         result=await execute(); receipts.append((name,result)); return result
     agent.journal=SimpleNamespace(receipts=AsyncMock(side_effect=lambda rid:receipts.copy()),mutate=AsyncMock(side_effect=mutate),find=AsyncMock(return_value=None))
+    async def preflight(svc,name,args,forced=None,query='',small_tutor=False):
+        return None,TOOLS[name].schema.model_validate(args).model_dump(mode='json')
+    agent.flows=SimpleNamespace(prepare=AsyncMock(side_effect=preflight),waiting_parent=AsyncMock())
     details={'agents':[],'tool_calls':0}
     return agent,user,family,llm,registry,details
 
@@ -137,3 +141,40 @@ async def test_exhausted_does_not_route_or_invoke_tools():
     answer,status=await a._run_graph(u,f,'Создай поручение',[],'rid',[],d)
     assert status=='failed' and '/tasks' in answer
     l.json.assert_not_awaited(); l.chat.assert_not_awaited(); r.execute.assert_not_awaited()
+
+
+async def test_graph_stops_on_missing_slot_without_escalation_or_write():
+    a,u,f,l,r,d=setup()
+    l.json.return_value={'groups':['family'],'complexity':'simple','needs_tools':True}
+    l.chat.return_value=call('create_task',{'description':'Тест'})
+    a.flows.prepare.side_effect=None
+    a.flows.prepare.return_value=({'flow_status':'clarification_required','flow_id':'f','message':'На какую дату?'},None)
+    answer,status=await a._run_graph(u,f,'Назначь поручение',[],'rid',[],d)
+    assert status=='waiting' and 'На какую дату?' in answer and 'Поручение создано' not in answer
+    assert l.chat.await_count==1 and r.execute.await_count==0
+    assert a.flows.prepare.await_args.args[1:3]==('create_task',{'description':'Тест'})
+
+
+async def test_graph_explicit_clarification_uses_target_and_stops_other_writes():
+    a,u,f,l,r,d=setup()
+    l.json.return_value={'groups':['family'],'complexity':'simple','needs_tools':True}
+    first=call('request_clarification',{'target':'mark_task_done','arguments':{},'field':'oid','query':'посуду'})
+    u.role='child'
+    l.chat.return_value=Message(tool_calls=[*first.tool_calls,*call('add_to_shopping_list',{'title':'Хлеб'},'c2').tool_calls])
+    a.flows.prepare.side_effect=None
+    a.flows.prepare.return_value=({'flow_status':'clarification_required','flow_id':'f','message':'Выберите поручение'},None)
+    answer,status=await a._run_graph(u,f,'Отметь посуду и добавь хлеб',[],'rid',[],d)
+    assert status=='waiting' and 'Выберите поручение' in answer
+    assert a.flows.prepare.await_args.args[1:]==('mark_task_done',{},'oid','посуду')
+    r.execute.assert_not_awaited()
+
+
+async def test_graph_parent_approval_is_waiting_not_success():
+    a,u,f,l,r,d=setup('child')
+    l.json.return_value={'groups':['calendar'],'complexity':'simple','needs_tools':True}
+    l.chat.return_value=call('change_calendar_event',{'event_id':12,'action':'move','new_time':'2030-01-02T18:00'})
+    r.execute.return_value={'pending_approval':7}
+    answer,status=await a._run_graph(u,f,'Перенеси событие',[],'rid',[],d)
+    assert status=='waiting' and 'пока не изменено' in answer
+    a.flows.waiting_parent.assert_awaited_once()
+    assert l.chat.await_count==1

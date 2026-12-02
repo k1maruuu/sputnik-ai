@@ -1,6 +1,6 @@
 from uuid import uuid4
 from datetime import datetime, date, timezone
-from sqlalchemy import BigInteger, String, Text, ForeignKey, DateTime, Date, Integer, Boolean, JSON, UniqueConstraint, Index
+from sqlalchemy import BigInteger, String, Text, ForeignKey, DateTime, Date, Integer, Boolean, JSON, UniqueConstraint, Index, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 def now(): return datetime.now(timezone.utc)
@@ -40,6 +40,7 @@ class Event(Base):
     title: Mapped[str] = mapped_column(String(200))
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     cancelled: Mapped[bool] = mapped_column(Boolean, default=False)
+    version: Mapped[int] = mapped_column(Integer, default=1)
 class Task(Base):
     __tablename__ = 'tasks'
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -97,6 +98,8 @@ class EventChange(Base):
     action: Mapped[str] = mapped_column(String(10))
     new_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(16), default='pending')
+    expected_version: Mapped[int] = mapped_column(Integer)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 class ReminderRule(Base):
     __tablename__ = 'reminder_rules'
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -125,3 +128,19 @@ class AgentOperation(Base):
     tool: Mapped[str] = mapped_column(String(80))
     result: Mapped[dict] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class DialogFlow(Base):
+    """Compact durable state; Redis history is not authoritative."""
+    __tablename__ = 'dialog_flows'
+    __table_args__ = (Index('uq_dialog_flows_active_user','user_id',unique=True,postgresql_where=text('active IS TRUE'),sqlite_where=text('active IS TRUE')),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: uuid4().hex)
+    user_id: Mapped[int] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), index=True)
+    family_id: Mapped[int] = mapped_column(ForeignKey('families.id', ondelete='CASCADE'))
+    status: Mapped[str] = mapped_column(String(32))
+    active: Mapped[bool] = mapped_column(Boolean, default=False)
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    event_change_id: Mapped[int | None] = mapped_column(ForeignKey('event_changes.id', ondelete='SET NULL'), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

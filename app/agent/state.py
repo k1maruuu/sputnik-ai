@@ -1,0 +1,315 @@
+"""Durable, role-scoped dialogs. Each resume executes a saved tool, not a new plan.
+
+A user row lock serializes state transitions; Redis still serializes bot requests.
+A confirmed write, its receipt and the final dialog state share one transaction.
+"""
+from datetime import timedelta
+from sqlalchemy import select, delete, or_, and_
+from pydantic import ValidationError
+from app.domain.models import (DialogFlow, EventChange, Event, User, Task, TaskOccurrence,
+    ShoppingItem, ReminderRule, HomeworkSession, now)
+from app.domain.services import DomainError, require, local_dt, finish_event_change
+from app.agent.tools import TOOLS
+from app.agent.clarification import PROMPTS, OBJECT_FIELDS, missing_slot, parse_slot, new_topic
+from app.agent.operations import stable_id
+from app.agent.budget import simple_tutor_context
+from app.agent.orchestrator import render
+
+IDLE='IDLE'; CLARIFICATION_REQUIRED='CLARIFICATION_REQUIRED'; CONFIRMATION_REQUIRED='CONFIRMATION_REQUIRED'
+EXECUTING='EXECUTING'; COMPLETED='COMPLETED'; FAILED='FAILED'; CANCELLED='CANCELLED'; EXPIRED='EXPIRED'
+PENDING=(CLARIFICATION_REQUIRED,CONFIRMATION_REQUIRED)
+TERMINAL=(COMPLETED,FAILED,CANCELLED,EXPIRED)
+
+
+def destructive(name,args):
+    return (name in ('cancel_task_series','cancel_recurring_reminder') or
+            name=='change_calendar_event' and args.get('action')=='cancel' or
+            name=='change_shopping_item' and args.get('action')=='delete')
+
+
+def touch(row):
+    row.revision+=1; row.updated_at=now()
+
+
+def end(row,status):
+    row.status=status; row.active=False; touch(row)
+
+
+def prompt(row):
+    p=row.payload
+    if row.status==CONFIRMATION_REQUIRED:
+        return p.get('message','Подтвердите действие.')+'\nОтветьте «да» или «нет».'
+    msg=PROMPTS[p['field']]
+    if p.get('parts'):
+        msg='Дата или время сохранены. '+('Укажите время ЧЧ:ММ.' if 'day' in p['parts'] else 'Укажите дату.')
+    if p.get('choices'):
+        msg+='\n'+'\n'.join(f'{i}. {c["label"]}' for i,c in enumerate(p['choices'],1))
+        if p.get('truncated'): msg+='\nПоказаны первые варианты. Если нужного нет, /new и уточните название.'
+    return msg+'\n/pause — отложить, /cancel — отменить.'
+
+
+def pending_result(row):
+    return {'flow_status':'clarification_required' if row.status==CLARIFICATION_REQUIRED else 'confirmation_required',
+            'flow_id':row.id,'message':prompt(row)}
+
+
+class Flows:
+    def __init__(self,sessions,settings,registry,journal):
+        self.sessions=sessions; self.settings=settings; self.registry=registry; self.journal=journal
+
+    async def lock_user(self,svc):
+        actor=await svc.s.get(User,svc.u.id,with_for_update=True,populate_existing=True)
+        require(actor and actor.family_id==svc.f.id and actor.role==svc.u.role,'Доступ изменился.','forbidden')
+
+    async def rows(self,svc):
+        rows=(await svc.s.scalars(select(DialogFlow).where(DialogFlow.user_id==svc.u.id,
+            DialogFlow.family_id==svc.f.id,DialogFlow.status.in_(PENDING),DialogFlow.event_change_id.is_(None))
+            .order_by(DialogFlow.updated_at.desc()).with_for_update())).all()
+        for row in rows:
+            if row.expires_at<=now(): end(row,EXPIRED)
+        await svc.s.flush()
+        return [r for r in rows if r.status in PENDING]
+
+    async def trim(self,svc):
+        rows=await self.rows(svc)
+        suspended=[r for r in rows if not r.active]
+        for row in suspended[self.settings.max_suspended_flows:]: end(row,CANCELLED)
+
+    async def create(self,svc,status,payload,ttl):
+        await self.lock_user(svc)
+        for row in await self.rows(svc):
+            if row.active: row.active=False; touch(row)
+        await svc.s.flush()  # partial unique index: clear previous active before insert
+        row=DialogFlow(user_id=svc.u.id,family_id=svc.f.id,status=status,active=True,
+            expires_at=now()+ttl,payload=payload)
+        svc.s.add(row); await svc.s.flush(); await self.trim(svc)
+        return row
+
+    async def child_ids(self,svc):
+        if svc.u.role=='child': return [svc.u.id]
+        return [await svc.target(c['id']) for c in await svc.children()]
+
+    async def candidates(self,svc,name,field,args,query=''):
+        limit=self.settings.flow_choices_limit
+        # Query only objects accessible to the current actor. No options supplied by LLM.
+        if field=='child_id':
+            rows=[{'value':x['id'],'label':x['label']} for x in await svc.children()]
+        elif field in ('oid','task_id'):
+            ids=await self.child_ids(svc)
+            if field=='oid':
+                allowed=['done','confirmed'] if name=='confirm_task' else ['active']
+                q=select(TaskOccurrence,Task).join(Task).where(Task.family_id==svc.f.id,Task.child_id.in_(ids),
+                    Task.active.is_(True),TaskOccurrence.status.in_(allowed))
+                if name=='mark_task_done': q=q.where(TaskOccurrence.day<=svc.today)
+                data=(await svc.s.execute(q.order_by(TaskOccurrence.due_at,TaskOccurrence.id).limit(101))).all()
+                rows=[{'value':o.id,'label':f'{t.description} · {o.day} · #{o.id}'} for o,t in data]
+            else:
+                data=(await svc.s.scalars(select(Task).where(Task.family_id==svc.f.id,Task.child_id.in_(ids),Task.active.is_(True)).order_by(Task.id).limit(101))).all()
+                rows=[{'value':x.id,'label':f'{x.description} · #{x.id}'} for x in data]
+        elif field=='event_id':
+            ids=await self.child_ids(svc)
+            from sqlalchemy import or_
+            data=(await svc.s.scalars(select(Event).where(Event.family_id==svc.f.id,Event.cancelled.is_(False),
+                Event.starts_at>now(),or_(Event.calendar=='family',Event.child_id.in_(ids))).order_by(Event.starts_at,Event.id).limit(101))).all()
+            from zoneinfo import ZoneInfo
+            rows=[{'value':e.id,'label':f'{e.title} · {e.starts_at.astimezone(ZoneInfo(svc.f.timezone)):%d.%m %H:%M} · #{e.id}'} for e in data]
+        elif field=='item_id':
+            rows=[{'value':x['id'],'label':f'{x["title"]} · #{x["id"]}'} for x in await svc.shopping()]
+        elif field=='rule_id':
+            rows=[{'value':x['id'],'label':f'{x["title"]} · {x["time"]} · #{x["id"]}'} for x in await svc.reminders()]
+        elif field=='session_id':
+            data=(await svc.s.scalars(select(HomeworkSession).where(HomeworkSession.child_id==svc.u.id,HomeworkSession.result.is_(None)).order_by(HomeworkSession.id.desc()).limit(101))).all()
+            rows=[{'value':x.id,'label':f'{x.topic} · #{x.id}'} for x in data]
+        elif field=='change_id':
+            data=(await svc.s.execute(select(EventChange,Event).join(Event).where(Event.family_id==svc.f.id,Event.creator_id==svc.u.id,EventChange.status=='pending',EventChange.expires_at>now()).order_by(EventChange.id).limit(101))).all()
+            rows=[{'value':c.id,'label':f'{e.title} · запрос #{c.id}'} for c,e in data]
+        else: return [],False
+        if query:
+            filtered=[x for x in rows if query.casefold() in x['label'].casefold()]
+            if filtered: rows=filtered
+        return rows[:limit],len(rows)>limit
+
+    async def snapshot(self,svc,name,args):
+        # Ownership is checked before a confirmation is offered, and again on execution.
+        if name=='change_calendar_event':
+            e=await svc.calendar_target(args['event_id']); require(e.starts_at>now(),'Время события прошло.','conflict')
+            return stable_id(e.id,e.version,e.starts_at.isoformat(),e.cancelled),f'Отменить событие «{e.title}»?'
+        if name=='cancel_task_series':
+            svc.parent(); t=await svc.s.get(Task,args['task_id'],with_for_update=True); require(t and t.family_id==svc.f.id and t.active,'Серия не найдена.','not_found')
+            await svc.target((await svc.s.get(User,t.child_id)).public_id)
+            return stable_id(t.id,t.description,t.recurrence,t.weekdays,t.start_date.isoformat(),t.local_time,t.active),f'Отменить всю серию «{t.description}»?'
+        if name=='change_shopping_item':
+            x=await svc.s.get(ShoppingItem,args['item_id'],with_for_update=True); require(x and x.family_id==svc.f.id,'Покупка не найдена.','not_found')
+            return stable_id(x.id,x.title,x.purchased),f'Удалить «{x.title}» из покупок?'
+        r=await svc.s.get(ReminderRule,args['rule_id'],with_for_update=True); require(r and r.user_id==svc.u.id and r.active,'Напоминание не найдено.','not_found')
+        return stable_id(r.id,r.title,r.recurrence,r.weekdays,r.start_date.isoformat(),r.local_time,r.active),f'Отменить напоминание «{r.title}»?'
+
+    async def prepare(self,svc,name,args,forced=None,query='',row=None,confirmed=False,small_tutor=False):
+        """Return pending state or validated arguments. Existing state is updated in place."""
+        t=TOOLS.get(name); require(t and t.group!='control' and svc.u.role in t.roles,'Инструмент недоступен.','forbidden')
+        require(isinstance(args,dict) and set(args)<=set(t.schema.model_fields),'Некорректные параметры.','validation_error')
+        field=forced or missing_slot(name,args)
+        if forced:
+            require(forced in PROMPTS and forced in t.schema.model_fields,'Нельзя уточнить такой параметр.','validation_error')
+        # Required child is inferred only when exactly one linked child exists.
+        if not field and svc.u.role=='parent' and args.get('child_id') is None and (name in ('create_task','get_tasks','get_reports') or name=='create_calendar_event' and args.get('calendar','family')=='school'):
+            children=await svc.children()
+            if len(children)!=1: field='child_id'
+            else: args={**args,'child_id':children[0]['id']}
+        if field:
+            await self.lock_user(svc)
+            args=dict(args); previous=args.pop(field,None); parts={}
+            if field in ('starts_at','when','new_time') and isinstance(previous,str):
+                parsed,partial=parse_slot(field,previous,svc.today)
+                if parsed is None: parts=partial
+            choices,truncated=await self.candidates(svc,name,field,args,query)
+            if field in OBJECT_FIELDS and not choices: raise DomainError('Нет доступных объектов для выбора.','not_found')
+            payload={'tool':name,'args':args,'field':field,'choices':choices,'truncated':truncated,'parts':parts,'small_tutor':bool(small_tutor and t.group=='tutor')}
+            if row is None: row=await self.create(svc,CLARIFICATION_REQUIRED,payload,timedelta(hours=self.settings.clarification_hours))
+            else: row.status=CLARIFICATION_REQUIRED; row.payload=payload; touch(row)
+            return pending_result(row),None
+        try: args=t.schema.model_validate(args).model_dump(mode='json')
+        except ValidationError as exc: raise DomainError('Некорректные параметры.','validation_error') from exc
+        if destructive(name,args) and not confirmed:
+            await self.lock_user(svc)
+            snapshot,message=await self.snapshot(svc,name,args)
+            payload={'tool':name,'args':args,'snapshot':snapshot,'message':message}
+            if row is None: row=await self.create(svc,CONFIRMATION_REQUIRED,payload,timedelta(minutes=self.settings.destructive_confirmation_minutes))
+            else:
+                row.status=CONFIRMATION_REQUIRED; row.payload=payload; row.expires_at=now()+timedelta(minutes=self.settings.destructive_confirmation_minutes); touch(row)
+            return pending_result(row),None
+        return None,args
+
+    async def waiting_parent(self,svc,name,args,result,row=None):
+        cid=result['pending_approval']; c=await svc.s.get(EventChange,cid)
+        if row is None:
+            existing=await svc.s.scalar(select(DialogFlow).where(DialogFlow.user_id==svc.u.id,DialogFlow.event_change_id==cid).limit(1))
+            if existing: return
+            row=DialogFlow(user_id=svc.u.id,family_id=svc.f.id,active=False,status=CONFIRMATION_REQUIRED,
+                payload={'tool':name,'args':args,'waiting_parent':True},expires_at=c.expires_at,event_change_id=cid); svc.s.add(row)
+        else:
+            row.status=CONFIRMATION_REQUIRED; row.active=False; row.event_change_id=cid
+            row.expires_at=c.expires_at; row.payload={'tool':name,'args':args,'waiting_parent':True}; touch(row)
+
+    async def active(self,user):
+        async with self.sessions() as s:
+            return await s.scalar(select(DialogFlow).where(DialogFlow.user_id==user.id,DialogFlow.family_id==user.family_id,
+                DialogFlow.active.is_(True),DialogFlow.status.in_(PENDING),DialogFlow.expires_at>now()))
+
+    async def suspended(self,user):
+        async with self.sessions() as s:
+            return (await s.scalars(select(DialogFlow).where(DialogFlow.user_id==user.id,DialogFlow.family_id==user.family_id,
+                DialogFlow.active.is_(False),DialogFlow.event_change_id.is_(None),DialogFlow.status.in_(PENDING),DialogFlow.expires_at>now()).order_by(DialogFlow.updated_at.desc()))).all()
+
+    async def intercept(self,svc,text,rid,action=None):
+        cmd=text.strip().casefold()
+        if cmd in ('/cancel','/pause','/forget','/new','/resume') or cmd.startswith('/resume ') or action and action[2]=='resume':
+            async def control(): return await self._intercept(svc,text,rid,action)
+            return await self.journal.mutate(svc.s,rid,'dialog_action',{'command':cmd,'callback':action},control)
+        return await self._intercept(svc,text,rid,action)
+
+    async def _intercept(self,svc,text,rid,action=None):
+        """Return a durable dialog result or None to route a new request."""
+        await self.lock_user(svc); rows=await self.rows(svc)
+        active=next((r for r in rows if r.active),None)
+        cmd=text.strip().casefold()
+        if action:
+            ident,rev,choice=action
+            row=next((r for r in rows if r.id==ident),None)
+            if not row or row.revision!=rev: return {'message':'Кнопка устарела. /resume — доступные сценарии.','final_status':'failed'}
+            if choice=='resume': cmd='/resume '+row.id
+            elif not row.active: return {'message':'Сценарий приостановлен. Сначала /resume.','final_status':'failed'}
+            else: active=row; cmd=choice
+        if cmd=='/new' or cmd.startswith('/new '):
+            if active: active.active=False; touch(active); await self.trim(svc)
+            return {'message':'Начните новый запрос. /resume — продолжить прежний.','final_status':'completed'} if cmd=='/new' else None
+        if cmd in ('/cancel','/pause','/forget'):
+            targets=rows if cmd=='/forget' else ([active] if active else [])
+            if not targets: return {'message':'Нет активного сценария.','final_status':'completed'}
+            for row in targets:
+                if cmd=='/pause': row.active=False; touch(row)
+                else: end(row,CANCELLED)
+            await self.trim(svc)
+            return {'message':'Сценарий отложен. /resume — продолжить.' if cmd=='/pause' else 'Незавершенный сценарий отменен. Уже выполненные действия сохранены.','final_status':'completed'}
+        if cmd=='/resume' or cmd.startswith('/resume '):
+            if cmd=='/resume':
+                if active: return {**pending_result(active),'final_status':'waiting'}
+                suspended=[r for r in rows if not r.active]
+                if len(suspended)!=1: return {'message':'Выберите отложенный сценарий.' if suspended else 'Нет отложенных сценариев.','final_status':'waiting' if suspended else 'completed'}
+                target=suspended[0]
+            else: target=next((r for r in rows if r.id==cmd.split(' ',1)[1]),None)
+            if not target: return {'message':'Сценарий недоступен или истек.','final_status':'failed'}
+            if active and active.id!=target.id: active.active=False; touch(active); await svc.s.flush()
+            target.active=True; touch(target); await self.trim(svc)
+            return {**pending_result(target),'final_status':'waiting'}
+        if not active: return None
+        p=active.payload
+        if not action and new_topic(text):
+            active.active=False; touch(active); await self.trim(svc); return {'route_new':True}
+        async def change():
+            if active.status==CONFIRMATION_REQUIRED:
+                if cmd in ('нет','отклонить','reject','отмена'):
+                    end(active,CANCELLED); return {'message':'Действие отменено.','final_status':'completed'}
+                if cmd not in ('да','подтвердить','confirm','подтверждаю'):
+                    return {**pending_result(active),'final_status':'waiting'}
+                try:
+                    current,_=await self.snapshot(svc,p['tool'],p['args'])
+                except DomainError:
+                    end(active,FAILED); return {'message':'Объект изменился или больше недоступен. Начните новый запрос.','final_status':'failed'}
+                if current!=p['snapshot']:
+                    end(active,FAILED); return {'message':'Объект изменился. Начните новый запрос.','final_status':'failed'}
+                args=p['args']; confirmed=True
+            else:
+                if action and cmd.isdecimal():
+                    choices=p.get('choices',[]); idx=int(cmd)
+                    value=choices[idx]['value'] if 0<=idx<len(choices) else None; parts=p.get('parts',{})
+                elif action:
+                    return {'message':'Кнопка недоступна для этого сценария.','final_status':'failed'}
+                else:
+                    value,parts=parse_slot(p['field'],text,svc.today,p.get('choices',[]),p.get('parts'))
+                    if p.get('truncated') and p['field'] in OBJECT_FIELDS and not (text.strip().isdecimal() or text.strip().startswith('#') or text.strip().casefold() in ('первый','второй','третий','четвертый','четвёртый','пятый') or any(text.strip().casefold()==c['label'].casefold() for c in p.get('choices',[]))): value=None
+                if value is None:
+                    if parts!=p.get('parts',{}): active.payload={**p,'parts':parts}; touch(active)
+                    return {**pending_result(active),'final_status':'waiting'}
+                args={**p['args'],p['field']:value}
+                if p['field'] in ('day','clock'):
+                    for key in ('day','clock'):
+                        if key in parts and key in TOOLS[p['tool']].schema.model_fields: args[key]=parts[key]
+                confirmed=False
+            if active.expires_at<=now():
+                end(active,EXPIRED); return {'message':'Срок действия сценария истек. Начните новый запрос.','final_status':'failed'}
+            name=p['tool']; active.status=EXECUTING; touch(active)
+            try:
+                async with svc.s.begin_nested():
+                    pending,validated=await self.prepare(svc,name,args,row=active,confirmed=confirmed,small_tutor=p.get('small_tutor',False))
+                    if pending: return {**pending,'final_status':'waiting'}
+                    token=simple_tutor_context.set(bool(p.get('small_tutor') and TOOLS[name].group=='tutor'))
+                    try: result=await self.registry.execute(svc,name,validated)
+                    finally: simple_tutor_context.reset(token)
+                    require(isinstance(result,(dict,list)) and not (isinstance(result,dict) and 'error' in result),'Операция не подтверждена.')
+                    if isinstance(result,dict) and result.get('pending_approval'):
+                        await self.waiting_parent(svc,name,validated,result,active)
+                        status='waiting'
+                    elif isinstance(result,dict) and result.get('status') in ('expired','stale'):
+                        end(active,FAILED); status='failed'
+                    else: end(active,COMPLETED); status='completed'
+                    return {'message':render(name,result),'final_status':status,'tool':name,'result':result}
+            except (DomainError,ValidationError,ValueError,TypeError) as exc:
+                # Savepoint rolls back business mutations; state remains available for diagnosis.
+                await svc.s.refresh(active); end(active,FAILED)
+                return {'message':str(exc) if isinstance(exc,DomainError) else 'Некорректные параметры. Начните новый запрос.','final_status':'failed'}
+        return await self.journal.mutate(svc.s,rid,'dialog_action',{'flow':active.id,'revision':active.revision},change)
+
+
+async def purge_flows(sessions,days):
+    async with sessions.begin() as s:
+        # EventChange decisions use event->change->flow lock order; expiry doesn't touch Event.
+        stamp=now()
+        changes=(await s.scalars(select(EventChange).join(Event).where(EventChange.status=='pending',or_(
+            EventChange.expires_at<=stamp,Event.cancelled.is_(True),Event.version!=EventChange.expected_version,
+            Event.starts_at<=stamp,and_(EventChange.action=='move',EventChange.new_time<=stamp)))
+            .limit(500).with_for_update(of=EventChange,skip_locked=True))).all()
+        for c in changes: await finish_event_change(s,c,'expired' if c.expires_at<=stamp else 'stale')
+        stale=(await s.scalars(select(DialogFlow).where(DialogFlow.event_change_id.is_(None),DialogFlow.status.in_(PENDING),DialogFlow.expires_at<=now()).limit(500).with_for_update(skip_locked=True))).all()
+        for row in stale: end(row,EXPIRED)
+        await s.execute(delete(DialogFlow).where(DialogFlow.status.in_(TERMINAL),DialogFlow.updated_at<now()-timedelta(days=days)))

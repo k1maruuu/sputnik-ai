@@ -6,6 +6,9 @@ import sys
 from app.config import Settings
 from app.integrations.llm import LLM, UsageTrace, trace_context
 from app.agent.tools import TOOLS
+from app.agent.prompts import agent_prompt
+from app.agent.clarification import missing_slot
+from app.agent.schemas import result_contract
 
 TOOL={'type':'function','function':{'name':'get_demo_value','description':'Return a synthetic demo value','parameters':{'type':'object','properties':{},'additionalProperties':False}}}
 
@@ -22,7 +25,7 @@ async def round_trip(llm,model):
 async def domain_probe(llm, model, name, request, expected, result):
     """Use actual project tool schema, but return synthetic data; never execute a write."""
     group=TOOLS[name].group
-    tools=[t.definition() for t in TOOLS.values() if t.group==group and 'parent' in t.roles]
+    tools=[t.definition() for t in TOOLS.values() if t.group in (group,'control') and 'parent' in t.roles]
     messages=[{'role':'system','content':'Ты тестовый семейный помощник. Вызови нужный инструмент. Дата указана точно. Часовой пояс Asia/Yakutsk. ID ребенка demo-child. После результата ответь только его probe_marker, не вызывай новые инструменты.'},
               {'role':'user','content':request}]
     first=await llm.chat(messages,model=model,tools=tools,max_tokens=256)
@@ -37,9 +40,28 @@ async def domain_probe(llm, model, name, request, expected, result):
         if actual.tzinfo is None: actual=actual.replace(tzinfo=ZoneInfo('Asia/Yakutsk'))
         if actual!=datetime.fromisoformat('2030-01-02T17:00:00+09:00'): raise ValueError('event time')
     messages.extend([{'role':'assistant','content':first.content or '', 'tool_calls':[c.model_dump() for c in calls]},
-        {'role':'tool','tool_call_id':calls[0].id,'content':json.dumps(result,ensure_ascii=False)}])
+        {'role':'tool','tool_call_id':calls[0].id,'content':json.dumps(result_contract(result).model_dump(exclude_none=True),ensure_ascii=False)}])
     second=await llm.chat(messages,model=model,tools=tools,max_tokens=128)
     if second.tool_calls or result['probe_marker'] not in (second.content or ''): raise ValueError('domain tool result round-trip')
+
+
+async def clarification_probe(llm,model):
+    tools=[t.definition() for t in TOOLS.values() if t.group in ('family','control') and 'parent' in t.roles]
+    messages=[{'role':'system','content':agent_prompt('parent',['family'],'Сейчас 2030-01-01. Один связанный ребенок demo-child.')},
+              {'role':'user','content':'Поручи ребенку собрать портфель.'}]
+    msg=await llm.chat(messages,model=model,tools=tools,max_tokens=256)
+    calls=msg.tool_calls or []
+    if len(calls)!=1: raise ValueError('expected one clarification or incomplete tool')
+    call=calls[0].function; args=json.loads(call.arguments)
+    if call.name=='request_clarification':
+        parsed=TOOLS[call.name].schema.model_validate(args)
+        if parsed.target!='create_task' or parsed.field not in ('day','clock') or not parsed.arguments.get('description'):
+            raise ValueError('wrong clarification')
+        if parsed.arguments.get('day') or parsed.arguments.get('clock'): raise ValueError('invented date/time')
+    elif call.name=='create_task':
+        if missing_slot(call.name,args) not in ('day','clock') or not args.get('description') or args.get('day') or args.get('clock'):
+            raise ValueError('invented date/time')
+    else: raise ValueError('wrong tool')
 
 
 async def compare_models(llm, large=False):
@@ -64,7 +86,7 @@ async def compare_models(llm, large=False):
     print('Deltas are indicative; other clients, delayed accounting and retries may affect results.')
 
 
-async def main(audio=False, quota_only=False, large=False, compare=False):
+async def main(audio=False, quota_only=False, large=False, compare=False, stage2=False):
     s=Settings(); llm=LLM(s); failed=[]
     if not s.team_key.get_secret_value(): raise SystemExit('TEAM_KEY missing')
     async def check(label, fn):
@@ -77,6 +99,11 @@ async def main(audio=False, quota_only=False, large=False, compare=False):
             print('remaining:',data['remaining'],'remainingTokens:',data['remainingTokens'], 'mode:',await llm.budget_mode())
         await check('quota',usage)
         if quota_only: return int(bool(failed))
+        if stage2:
+            for model in dict.fromkeys([s.router_model,s.agent_model]):
+                await check(model+' stage2 clarification',lambda m=model:clarification_probe(llm,m))
+                await check(model+' stage2 calendar contract',lambda m=model:domain_probe(llm,m,'get_calendar_events','Покажи семейный календарь на 2030-01-02.',{'day':'2030-01-02','calendar':'family'},{'probe_marker':'STAGE2_CALENDAR','synthetic':True}))
+            return int(bool(failed))
         if compare:
             await check('model quota comparison',lambda:compare_models(llm,large))
             return int(bool(failed))
@@ -98,6 +125,7 @@ async def main(audio=False, quota_only=False, large=False, compare=False):
         for i,(name,request,expected) in enumerate(cases):
             ok=await check(s.router_model+' '+name,lambda n=name,r=request,e=expected,i=i:domain_probe(llm,s.router_model,n,r,e,{'probe_marker':f'ZAYCHIK_DOMAIN_{i}','synthetic':True}))
             router_ok=router_ok and ok
+        ok=await check(s.router_model+' stage2 clarification',lambda:clarification_probe(llm,s.router_model)); router_ok=router_ok and ok
         model_list=[s.router_model,s.agent_model]
         if large and s.large_model_enabled and await llm.budget_mode()=='normal': model_list.append(s.tutor_model)
         else: print('Large model generation: SKIP (use --large in normal quota mode)')
@@ -121,5 +149,5 @@ async def main(audio=False, quota_only=False, large=False, compare=False):
     return int(bool(failed))
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(); p.add_argument('--audio',action='store_true'); p.add_argument('--quota-only',action='store_true'); p.add_argument('--large',action='store_true'); p.add_argument('--compare-models',action='store_true'); a=p.parse_args()
-    sys.exit(asyncio.run(main(a.audio,a.quota_only,a.large,a.compare_models)))
+    p=argparse.ArgumentParser(); p.add_argument('--audio',action='store_true'); p.add_argument('--quota-only',action='store_true'); p.add_argument('--large',action='store_true'); p.add_argument('--compare-models',action='store_true'); p.add_argument('--stage2',action='store_true'); a=p.parse_args()
+    sys.exit(asyncio.run(main(a.audio,a.quota_only,a.large,a.compare_models,a.stage2)))

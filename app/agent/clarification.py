@@ -1,0 +1,104 @@
+"""Deterministic slot parsing. Do not invent dates, times or object identifiers."""
+import re
+from datetime import date, datetime, timedelta
+from pydantic import ValidationError
+from app.agent.tools import TOOLS
+from app.agent.schemas import iso_day, clock, iso_datetime
+
+PROMPTS={'day':'На какую дату? Напишите «сегодня», «завтра» или ГГГГ-ММ-ДД.',
+    'clock':'Во сколько? Укажите время в формате ЧЧ:ММ.',
+    'starts_at':'На какую дату и время? Например, завтра 15:00.',
+    'when':'Когда напомнить? Например, завтра 07:00.',
+    'new_time':'На какую новую дату и время перенести событие?',
+    'child_id':'Для какого школьника?', 'oid':'Выберите экземпляр поручения.',
+    'task_id':'Выберите серию поручений.', 'event_id':'Выберите событие.',
+    'item_id':'Выберите покупку.', 'rule_id':'Выберите напоминание.',
+    'description':'Что именно нужно поручить?', 'title':'Как назвать?',
+    'topic':'Какую тему разобрать?', 'city':'Какой город указать?',
+    'weekdays':'Укажите дни недели (например, понедельник, среда).',
+    'recurrence':'Как часто повторять: ежедневно, еженедельно или по дням недели?',
+    'calendar':'Какой календарь: школьный или семейный?',
+    'action':'Какое действие выполнить?', 'session_id':'Выберите учебную сессию.',
+    'change_id':'Выберите запрос на согласование.', 'accept':'Подтвердить или отклонить?',
+    'answers':'Ответьте на контрольные вопросы; укажите ответы по одному на строку.'}
+OBJECT_FIELDS={'child_id','oid','task_id','event_id','item_id','rule_id','session_id','change_id'}
+
+
+def missing_slot(name,args):
+    schema=TOOLS[name].schema
+    if not isinstance(args,dict) or set(args)-set(schema.model_fields): return None
+    if args.get('recurrence')=='weekdays' and not args.get('weekdays'): return 'weekdays'
+    if args.get('action')=='move' and not args.get('new_time'): return 'new_time'
+    try: schema.model_validate(args)
+    except ValidationError as exc:
+        for error in exc.errors():
+            loc=error['loc']
+            if loc and loc[0] in PROMPTS and error['type']!='extra_forbidden': return loc[0]
+    return None
+
+
+def day_value(text,today):
+    text=text.strip().lower()
+    if text in ('сегодня','завтра','послезавтра'): return (today+timedelta(days=('сегодня','завтра','послезавтра').index(text))).isoformat()
+    try: return iso_day(text)
+    except ValueError: pass
+    if re.fullmatch(r'\d{1,2}\.\d{1,2}\.\d{4}',text):
+        try: return datetime.strptime(text,'%d.%m.%Y').date().isoformat()
+        except ValueError: pass
+    return None
+
+
+def clock_value(text):
+    m=re.fullmatch(r'(?:в\s+)?(\d{1,2}):(\d{2})',text.strip().lower())
+    if not m: return None
+    try: return clock(f'{int(m[1]):02}:{m[2]}')
+    except ValueError: return None
+
+
+def parse_slot(field,text,today,choices=(),parts=None):
+    """Return (value, accumulated date/time parts); None means more information."""
+    text=text.strip(); low=text.casefold(); parts=dict(parts or {})
+    if field in OBJECT_FIELDS:
+        ordinals={'первый':1,'первое':1,'первая':1,'второй':2,'второе':2,'вторая':2,'третий':3,'третье':3,'третья':3,'четвертый':4,'четвёртый':4,'четвертое':4,'пятый':5,'пятое':5}
+        ordinal=int(text) if text.isdecimal() and len(text)<=2 else ordinals.get(low.removeprefix('номер '))
+        if ordinal and 1<=ordinal<=len(choices): return choices[ordinal-1]['value'],parts
+        exact=[c for c in choices if low in ('#'+str(c['value']).casefold(),c['label'].casefold())]
+        if len(exact)==1: return exact[0]['value'],parts
+        # Unique spoken/text label within displayed options; ambiguity is never guessed.
+        partial=[c for c in choices if low and low in c['label'].casefold()]
+        if len(partial)==1: return partial[0]['value'],parts
+        return None,parts
+    if field in ('day','clock'):
+        m=re.fullmatch(r'(.+?)\s+(?:в\s+)?(\d{1,2}:\d{2})',low)
+        if m:
+            d,t=day_value(m[1],today),clock_value(m[2])
+            if d and t: return (d if field=='day' else t),{'day':d,'clock':t}
+        return (day_value(text,today) if field=='day' else clock_value(text)),parts
+    if field in ('starts_at','when','new_time'):
+        try: return iso_datetime(text),parts
+        except ValueError: pass
+        m=re.fullmatch(r'(.+?)\s+(?:в\s+)?(\d{1,2}:\d{2})',low)
+        if m:
+            d,t=day_value(m[1],today),clock_value(m[2])
+            if d and t: return d+'T'+t,parts
+        d,t=day_value(low,today),clock_value(low)
+        if d: parts['day']=d
+        if t: parts['clock']=t
+        if 'day' in parts and 'clock' in parts: return parts['day']+'T'+parts['clock'],parts
+        return None,parts
+    if field=='weekdays':
+        names=['понедельник','вторник','среда','четверг','пятница','суббота','воскресенье']
+        tokens=[x.strip() for x in re.split(r',|\s+и\s+',low) if x.strip()]
+        if tokens and all(x in names for x in tokens): return sorted(set(names.index(x) for x in tokens)),parts
+        return None,parts
+    values={'recurrence':{'ежедневно':'daily','каждый день':'daily','еженедельно':'weekly','по дням недели':'weekdays','разовое':'once'},
+        'calendar':{'школьный':'school','семейный':'family','оба':'both'},
+        'action':{'перенести':'move','отменить':'cancel','куплено':'buy','удалить':'delete'},
+        'accept':{'да':True,'подтвердить':True,'нет':False,'отклонить':False}}
+    if field in values: return values[field].get(low),parts
+    if field=='answers': return [line.strip() for line in text.splitlines() if line.strip()] or None,parts
+    return (text if text and len(text)<=400 else None),parts
+
+
+def new_topic(text):
+    return bool(re.match(r'^(?:а\s+)?(?:какая\b|какие\b|какой\b|что\b|покажи\b|расскажи\b|добавь\b|создай\b|поставь\b|объясни\b|погода\b|сколько\b|помоги\b)',text.strip().casefold()))
