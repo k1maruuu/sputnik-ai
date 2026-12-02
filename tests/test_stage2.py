@@ -99,6 +99,14 @@ def fixture(rows=(),role='parent'):
     return svc,flows,registry
 
 
+async def test_mark_task_done_candidates_use_imported_or():
+    svc,flows,_=fixture()
+    svc.target=AsyncMock(side_effect=lambda value: value)
+    svc.tasks=AsyncMock(return_value=[])
+    svc.s.execute=AsyncMock(return_value=SimpleNamespace(all=lambda: []))
+    assert await flows.candidates(svc,'mark_task_done','oid',{})==([],False)
+
+
 async def test_prepare_missing_fields_then_multiple_children():
     svc,flows,r=fixture()
     first,args=await flows.prepare(svc,'create_task',{'description':'Тест'})

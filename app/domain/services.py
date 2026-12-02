@@ -196,7 +196,7 @@ class Services:
     async def save_homework(self,day,subject,content,child_id=None,entry_id=None):
         return await self.write_diary('homework',day,subject,child_id,content=content,entry_id=entry_id)
     async def delete_diary(self,entry_id):
-        entry=await self.diary_target(entry_id); await self.s.delete(entry)
+        entry=await self.diary_target(entry_id); await self.s.delete(entry); await self.s.flush()
         return {'id':entry_id,'action':'delete'}
     async def diary_schedule(self,day,days=1,child_id=None,provider_factory=None):
         require(1<=days<=7)

@@ -153,8 +153,6 @@ class LLM:
                         else:
                             self.quota_at = float('-inf')
                             obs.quota_snapshot(self.quota, False)
-                            if trace: trace.unknown_usage += 1
-                            if model_stats is not None: model_stats['unknown_usage'] += 1
                     outcome = 'success'
                     return data
                 if status in (401, 403): raise LLMError('Нет доступа к конкурсному API GigaChat. Проверьте ключ и разрешения.')
@@ -176,15 +174,16 @@ class LLM:
                 obs.LLM_REQUESTS.labels(model,path,outcome).inc()
                 obs.LLM_DURATION.labels(model,path).observe(duration)
                 if metered:
-                    if reported_tokens is None: obs.LLM_UNKNOWN.labels(model).inc()
+                    if reported_tokens is None:
+                        obs.LLM_UNKNOWN.labels(model).inc()
+                        if trace: trace.unknown_usage += 1
+                        if model_stats is not None: model_stats['unknown_usage'] += 1
                     else: obs.LLM_TOKENS.labels(model).inc(reported_tokens)
                 if outcome != 'success': obs.ERRORS.labels('llm').inc()
                 obs.event('llm.response' if outcome == 'success' else 'llm.failed', model=model,
                           endpoint=path, status=status if status is not None else outcome,
                           duration_ms=int(duration*1000), tokens_used=reported_tokens, attempt=attempt+1)
             obs.event('llm.retry', endpoint=path, status=status, attempt=attempt+1)
-            if trace: trace.unknown_usage += 1
-            if model_stats is not None: model_stats['unknown_usage'] += 1
             # At low/unknown quota allow at most one retry, never use retries as a cascade.
             retries = min(self.settings.llm_retries,1) if metered and self._mode() in ('critical','unknown') else self.settings.llm_retries
             if attempt >= retries: break

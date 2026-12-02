@@ -114,7 +114,6 @@ class Flows:
                 rows=[{'value':x.id,'label':f'{x.description} · #{x.id}'} for x in data]
         elif field=='event_id':
             ids=await self.child_ids(svc)
-            from sqlalchemy import or_
             data=(await svc.s.scalars(select(Event).where(Event.family_id==svc.f.id,Event.cancelled.is_(False),
                 Event.starts_at>now(),or_(and_(Event.calendar=='family',Event.child_id.is_(None)),and_(Event.calendar=='school',Event.child_id.in_(ids)))).order_by(Event.starts_at,Event.id).limit(101))).all()
             from zoneinfo import ZoneInfo

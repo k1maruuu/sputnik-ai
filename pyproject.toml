@@ -14,6 +14,16 @@ package-mode = false
 [tool.poetry.group.dev.dependencies]
 pytest = ">=8,<10"
 pytest-asyncio = ">=0.24,<2"
+pytest-cov = ">=6,<8"
+ruff = ">=0.11,<1"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+# Existing compact code is retained; catch syntax, undefined names and invalid constructs.
+select = ["E9", "F63", "F7", "F82"]

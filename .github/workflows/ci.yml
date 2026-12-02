@@ -1,18 +1,71 @@
 name: CI
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
-  tests:
+  acceptance:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TEST_DATABASE_URL: postgresql+asyncpg://zaychik_test:localtest_only@127.0.0.1:55432/zaychik_test
+      DATABASE_URL: postgresql+asyncpg://zaychik_test:localtest_only@127.0.0.1:55432/zaychik_test
+      TEST_REDIS_URL: redis://127.0.0.1:56379/0
+      REDIS_URL: redis://127.0.0.1:56379/0
+      BOT_TOKEN: ''
+      TEAM_KEY: ''
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      - run: pip install 'poetry>=2,<3'
-      - run: poetry install --no-root
-      - run: poetry run pytest -q
-      - run: poetry run python -m compileall -q app
-      - run: poetry run alembic upgrade head --sql > /tmp/migration.sql
-      - name: Build Docker image and check ffmpeg
+      - name: Install tools and FFmpeg
+        run: |
+          python -m pip install 'poetry==2.2.1'
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+      - name: Resolve or validate lock
+        run: |
+          if [ ! -f poetry.lock ]; then
+            echo '::warning::poetry.lock absent; commit the generated CI artifact before release'
+            poetry lock
+          fi
+          poetry check --lock
+          poetry install --no-root
+      - name: Static analysis and formatting
+        run: |
+          poetry run ruff check app scripts tests alembic
+          # Legacy compact code is not reformatted as part of acceptance.
+          poetry run ruff format --check tests/conftest.py tests/test_acceptance_failure.py scripts/acceptance_live.py tests/test_acceptance_e2e.py
+          poetry run python -m compileall -q app scripts tests alembic
+      - name: Start dedicated test services
+        run: docker compose -p zaychik-acceptance -f compose.test.yaml up -d --wait
+      - name: Validate migrations on empty PostgreSQL
+        run: |
+          poetry run alembic upgrade head --sql > /tmp/migration.sql
+          poetry run alembic upgrade head
+          poetry run alembic current
+          poetry run alembic upgrade head
+      - name: Run unit, integration, agent and E2E tests
+        run: |
+          poetry run pytest --strict-acceptance -q -rs --junitxml=acceptance.xml --cov=app --cov-report=term-missing --cov-report=xml
+          # 80% target for critical business logic, not the entire application.
+          poetry run coverage report --include='app/domain/services.py,app/domain/tutor.py,app/domain/workflows.py,app/domain/reporting.py,app/domain/privacy.py' --fail-under=80
+      - name: Verify Redis AOF and actual backup/restore
+        run: sh scripts/check_recovery.sh
+      - name: Build Docker image and check FFmpeg
         run: |
           docker build --tag zaychik:ci .
           docker run --rm zaychik:ci ffmpeg -version
+      - name: Acceptance artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-results
+          if-no-files-found: warn
+          path: |
+            acceptance.xml
+            coverage.xml
+            poetry.lock
+            /tmp/migration.sql
+      - name: Remove disposable services and volumes
+        if: always()
+        run: docker compose -p zaychik-acceptance -f compose.test.yaml down -v
