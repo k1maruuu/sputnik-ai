@@ -14,7 +14,7 @@ from app.agent.graph import Agent
 from app.agent.operations import purge_journal
 from app.agent.state import purge_flows
 from app.bot.handlers import build_router
-from app.scheduler import tick
+from app.scheduler import tick, purge_notifications
 from app.api import create_api
 from app.security import SafeLogFilter
 
@@ -27,7 +27,7 @@ async def main():
     engine,sessions=create_db(settings); redis=Redis.from_url(settings.redis_url,decode_responses=True)
     llm=LLM(settings); rag=Rag(llm); registry=Registry(PostgresDiaryProvider,Tutor(llm,rag),settings); agent=Agent(llm,registry,sessions)
     bot=Bot(settings.bot_token.get_secret_value()); dp=Dispatcher(); dp.include_router(build_router(settings,sessions,agent,llm,rag,redis))
-    scheduler=AsyncIOScheduler(timezone='UTC'); scheduler.add_job(tick,'interval',seconds=15,args=[sessions,bot,settings.task_recovery_days],max_instances=1,coalesce=True); scheduler.add_job(purge_journal,'interval',hours=1,args=[sessions,settings.operation_retention_days],max_instances=1,coalesce=True); scheduler.add_job(purge_flows,'interval',minutes=1,args=[sessions,settings.flow_retention_days],max_instances=1,coalesce=True); scheduler.start()
+    scheduler=AsyncIOScheduler(timezone='UTC'); scheduler.add_job(tick,'interval',seconds=15,args=[sessions,bot,settings.task_recovery_days,settings.notification_max_attempts],max_instances=1,coalesce=True); scheduler.add_job(purge_journal,'interval',hours=1,args=[sessions,settings.operation_retention_days],max_instances=1,coalesce=True); scheduler.add_job(purge_flows,'interval',minutes=1,args=[sessions,settings.flow_retention_days],max_instances=1,coalesce=True); scheduler.add_job(purge_notifications,'interval',hours=1,args=[sessions,settings.notification_retention_days],max_instances=1,coalesce=True); scheduler.start()
     server=uvicorn.Server(uvicorn.Config(create_api(sessions,redis),host='0.0.0.0',port=8000,log_level='warning',access_log=False)); server.capture_signals=lambda: __import__('contextlib').nullcontext()
     api_task=asyncio.create_task(server.serve())
     try:

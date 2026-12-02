@@ -135,7 +135,7 @@ async def test_stale_rule_and_event_notifications_rejected():
     svc=service(); due=now()+timedelta(minutes=10)
     event=Event(id=5,family_id=1,creator_id=1,calendar='family',title='Тест',starts_at=due,cancelled=False,version=2,reminder_minutes=30)
     svc.s.get.return_value=event
-    n=SimpleNamespace(dedupe_key=f'event:5:{int(due.timestamp())}:1:1',recipient_id=1)
+    n=SimpleNamespace(dedupe_key=f'event:5:{int(due.timestamp())}:1:1',recipient_id=1,subject_child_id=None)
     assert (await valid_notification(svc.s,n))[0] is False
     n.dedupe_key=f'event:5:{int(due.timestamp())}:1:2'; event.cancelled=True
     assert (await valid_notification(svc.s,n))[0] is False
@@ -182,12 +182,12 @@ async def test_delivery_retry_then_no_duplicate_on_next_tick(monkeypatch):
     from app.domain.models import Notification
     from app.scheduler import tick
     svc=service(); s=svc.s
-    n=Notification(id=1,recipient_id=1,text='Synthetic reminder',due_at=now()-timedelta(seconds=1),attempts=0,dedupe_key='rule:9:2026-12-02:1')
+    n=Notification(id=1,recipient_id=1,text='Synthetic reminder',due_at=now()-timedelta(seconds=1),attempts=0,retry_base=0,status='pending',dedupe_key='rule:9:2026-12-02:1')
     r=ReminderRule(id=9,user_id=1,active=True,version=1,recurrence='once',once_at=n.due_at)
     @asynccontextmanager
     async def begin(): yield s
     sessions=SimpleNamespace(begin=begin)
-    s.scalar=AsyncMock(side_effect=lambda *_:n if n.sent_at is None and n.attempts<5 and n.due_at<=now() else None)
+    s.scalar=AsyncMock(side_effect=lambda *_:n if n.status=='pending' and n.due_at<=now() else None)
     s.get.return_value=n
     bot=SimpleNamespace(send_message=AsyncMock(side_effect=[RuntimeError('synthetic timeout'),None]))
     monkeypatch.setattr('app.scheduler.schedule_pending',AsyncMock())

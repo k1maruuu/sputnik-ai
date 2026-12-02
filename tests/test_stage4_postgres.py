@@ -70,7 +70,9 @@ async def test_required_functions_and_isolation():
             stale=Notification(recipient_id=cid,text='stale',due_at=now(),dedupe_key=f'event:{event.id}:{int(event.starts_at.timestamp())}:{cid}:{event.version-1}')
             assert not (await valid_notification(s,stale))[0]
             alarm_rows=(await s.scalars(select(Notification).where(Notification.dedupe_key.startswith(f'rule:{alarm["id"]}:')))).all()
-            assert len(alarm_rows)==1 and alarm_rows[0].text=='⏰ Новый будильник'
+            assert len(alarm_rows)==2
+            assert {n.status for n in alarm_rows}=={'pending','cancelled'}
+            assert next(n for n in alarm_rows if n.status=='pending').text=='⏰ Новый будильник'
             await p.cancel_reminder(alarm['id']); assert not await p.reminders()
             await p.delete_diary(lesson['id']); assert not await s.get(DiaryEntry,lesson['id'])
     finally:

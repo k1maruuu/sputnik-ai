@@ -177,10 +177,43 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         await execute(m,lambda svc:svc.confirm(int(ident),comment), views.action_screen)
     @r.message(Command('approve','reject'))
     async def approve(m:Message): await execute(m,lambda svc:svc.approve(int(args(m)),(m.text or '').split()[0].split('@')[0]=='/approve'), views.action_screen)
+    @r.message(Command('comment'))
+    async def comment_task(m:Message):
+        ident,_,comment=args(m).partition(' ')
+        await execute(m,lambda svc:svc.comment_task(int(ident),comment,source_message_id=m.message_id),views.action_screen)
+
+    @r.message(Command('notifications'))
+    async def notifications(m:Message):
+        parts=args(m).split()
+        if len(parts)>2: return await m.answer('Формат: /notifications [pending|sent|failed|cancelled] [страница]')
+        status=parts.pop(0) if parts and not parts[0].isdigit() else None
+        try:
+            page=int(parts[0]) if len(parts)==1 else 1
+            if len(parts)>1: raise ValueError
+        except ValueError: return await m.answer('Укажите номер страницы.')
+        await execute(m,lambda svc:svc.notifications(status,page),views.notifications_screen)
+
+    @r.message(Command('retry_notification'))
+    async def retry_notification(m:Message):
+        await execute(m,lambda svc:svc.retry_notification(int(args(m))))
+
     @r.message(Command('reports'))
     @r.message(F.text == views.REPORTS)
     async def reports(m: Message):
-        await execute(m, lambda svc: svc.reports(args(m) or None), views.reports_screen, clarify=("get_reports",{}))
+        from app.domain.reporting import report_dates
+        parts=args(m).split(); params={}
+        if parts and parts[0] not in ('day','week','month','custom'):
+            params['child_id']=parts.pop(0)
+        if parts:
+            params['period']=parts.pop(0)
+            if params['period']=='custom' and len(parts)==2:
+                params['start'],params['end']=parts; parts=[]
+            if parts or params['period'] not in ('day','week','month','custom'):
+                return await m.answer('Формат: /reports [ID школьника] [day|week|month|custom YYYY-MM-DD YYYY-MM-DD]')
+        async def get(svc):
+            report_dates(svc.today,params.get('start'),params.get('end'),params.get('period','week'))
+            return await svc.reports(**params)
+        await execute(m,get,views.reports_screen,clarify=('get_reports',params))
 
     @r.message(Command('schedule'))
     @r.message(F.text == views.SCHEDULE)

@@ -14,7 +14,7 @@ PROMPTS={'day':'На какую дату? Напишите «сегодня», �
     'child_id':'Для какого школьника?', 'oid':'Выберите экземпляр поручения.',
     'task_id':'Выберите серию поручений.', 'event_id':'Выберите событие.',
     'item_id':'Выберите покупку.', 'rule_id':'Выберите напоминание.',
-    'description':'Что именно нужно поручить?', 'title':'Как назвать?',
+    'comment':'Какой комментарий оставить?', 'start':'Начало периода (ГГГГ-ММ-ДД).','end':'Конец периода (ГГГГ-ММ-ДД).','description':'Что именно нужно поручить?', 'title':'Как назвать?',
     'topic':'Какую тему разобрать?', 'city':'Какой город указать?',
     'weekdays':'Укажите дни недели (например, понедельник, среда).',
     'recurrence':'Как часто повторять: ежедневно, еженедельно или по дням недели?',
@@ -30,6 +30,9 @@ def missing_slot(name,args):
     if not isinstance(args,dict) or set(args)-set(schema.model_fields): return None
     if args.get('recurrence')=='weekdays' and not args.get('weekdays'): return 'weekdays'
     if args.get('action')=='move' and not args.get('new_time'): return 'new_time'
+    if name=='get_reports' and (args.get('period')=='custom' or args.get('start') or args.get('end')):
+        if not args.get('start'): return 'start'
+        if not args.get('end'): return 'end'
     try: schema.model_validate(args)
     except ValidationError as exc:
         for error in exc.errors():
@@ -69,6 +72,7 @@ def parse_slot(field,text,today,choices=(),parts=None):
         partial=[c for c in choices if low and low in c['label'].casefold()]
         if len(partial)==1: return partial[0]['value'],parts
         return None,parts
+    if field in ('start','end'): return day_value(text,today),parts
     if field=='end_clock': return clock_value(text),parts
     if field=='reminder_minutes': return (int(text) if text.isdecimal() and len(text)<=5 and int(text)<=10080 else None),parts
     if field=='titles': return ([t.strip() for t in text.split(',') if t.strip()] or None),parts
@@ -100,6 +104,7 @@ def parse_slot(field,text,today,choices=(),parts=None):
         'action':{'перенести':'move','отменить':'cancel','куплено':'buy','удалить':'delete'},
         'accept':{'да':True,'подтвердить':True,'нет':False,'отклонить':False}}
     if field in values: return values[field].get(low),parts
+    if field=='comment': return (text if text and len(text)<=500 else None),parts
     if field=='answers': return [line.strip() for line in text.splitlines() if line.strip()] or None,parts
     return (text if text and len(text)<=400 else None),parts
 

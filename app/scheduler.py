@@ -1,6 +1,6 @@
 from datetime import datetime,timedelta,time,timezone,date
 from zoneinfo import ZoneInfo
-from sqlalchemy import select
+from sqlalchemy import select, delete, or_
 from app.domain.models import Family,Task,TaskOccurrence,Event,EventChange,Notification,User,ReminderRule,ParentChildLink,now
 from app.domain.services import recover_task,enqueue,matches,finish_event_change
 
@@ -27,14 +27,22 @@ async def schedule_pending(s,recovery_days):
     for rule,f in rules:
         today=datetime.now(ZoneInfo(f.timezone)).date()
         if rule.recurrence=='once':
-            # One-off alarms are inserted transactionally by the write service (or migration).
+            # One-off alarms are inserted transactionally. Once a failed record ages
+            # out of retention, retire the rule rather than leave an orphan alarm.
+            if rule.once_at and rule.once_at<=now():
+                key=f'rule:{rule.id}:{rule.start_date}'
+                filters=[Notification.dedupe_key==f'{key}:{rule.version}']
+                if rule.version==1: filters.append(Notification.dedupe_key==key)
+                if not await s.scalar(select(Notification.id).where(or_(*filters)).limit(1)):
+                    rule.active=False
             continue
         if matches(rule,today):
             due=datetime.combine(today,time.fromisoformat(rule.local_time),ZoneInfo(f.timezone)).astimezone(timezone.utc)
             # Preserve deduplication for legacy rules when upgrading.
             old=await s.scalar(select(Notification.id).where(Notification.dedupe_key==f'rule:{rule.id}:{today}')) if rule.version==1 else None
             if not old:
-                await enqueue(s,rule.user_id,'⏰ '+rule.title,due,key=f'rule:{rule.id}:{today}:{rule.version}')
+                user=await s.get(User,rule.user_id)
+                await enqueue(s,rule.user_id,'⏰ '+rule.title,due,key=f'rule:{rule.id}:{today}:{rule.version}',kind='personal_reminder',child_id=user.id if user and user.role=='child' else None)
     events=(await s.scalars(select(Event).where(Event.cancelled.is_(False),Event.reminder_minutes>0,
         Event.starts_at>now(),Event.starts_at<=now()+timedelta(days=7)).order_by(Event.id)
         .with_for_update(skip_locked=True))).all()
@@ -47,14 +55,20 @@ async def schedule_pending(s,recovery_days):
             prefix=f'event:{e.id}:{int(e.starts_at.timestamp())}:{uid}'
             # A previously delivered reminder for the same start time must not be sent again.
             old=await s.scalar(select(Notification.id).where(Notification.dedupe_key==prefix)) if e.version==1 else None
-            from sqlalchemy import or_
             sent=await s.scalar(select(Notification.id).where(or_(Notification.dedupe_key==prefix,Notification.dedupe_key.startswith(prefix+':')),Notification.sent_at.is_not(None)).limit(1))
             if not old and not sent:
-                await enqueue(s,uid,f'📅 Скоро: {e.title}',key=f'{prefix}:{e.version}')
+                user=await s.get(User,uid)
+                await enqueue(s,uid,f'📅 Скоро: {e.title}',key=f'{prefix}:{e.version}',kind='calendar_reminder',child_id=e.child_id or (uid if user and user.role=='child' else None))
 
 
 async def valid_notification(s,n):
     """Called under the domain lock before the notification lock. Return validity and optional rule."""
+    if n.subject_child_id is not None:
+        child=await s.get(User,n.subject_child_id); recipient=await s.get(User,n.recipient_id)
+        if not child or child.role!='child' or not recipient or recipient.family_id!=child.family_id:
+            return False,None
+        if recipient.id!=child.id and (recipient.role!='parent' or not await s.get(ParentChildLink,(recipient.id,child.id))):
+            return False,None
     parts=(n.dedupe_key or '').split(':'); kind=parts[0]
     if kind=='task':
         first=await s.get(TaskOccurrence,int(parts[1]))
@@ -83,34 +97,47 @@ async def valid_notification(s,n):
             await finish_event_change(s,c,'expired'); return False,None
         if e.cancelled or e.version!=c.expected_version or e.starts_at<=now() or e.creator_id!=n.recipient_id:
             await finish_event_change(s,c,'stale'); return False,None
-        return True,None
+        return bool(await event_visible(s,e,n.recipient_id) and await event_visible(s,e,c.requester_id)),None
     return True,None
 
 
-async def tick(sessions,bot,recovery_days=14):
+async def tick(sessions,bot,recovery_days=14,max_attempts=5):
     async with sessions.begin() as s:
         await schedule_pending(s,recovery_days)
     for _ in range(25):
         async with sessions.begin() as s:
             # Domain-first lock order, consistent with write services. Only one polling instance.
-            n=await s.scalar(select(Notification).where(Notification.sent_at.is_(None),Notification.attempts<5,
+            n=await s.scalar(select(Notification).where(Notification.status=='pending',
                 Notification.due_at<=now()).order_by(Notification.due_at,Notification.id).limit(1))
             if not n: break
             valid,rule=await valid_notification(s,n)
             n=await s.get(Notification,n.id,with_for_update=True,populate_existing=True)
-            if not n or n.sent_at is not None or n.attempts>=5 or n.due_at>now(): continue
+            if not n or n.status!='pending' or n.due_at>now(): continue
             if not valid:
-                # Obsolete pending messages are not delivery receipts.
-                await s.delete(n); continue
+                n.status='cancelled'; n.terminal_at=now(); continue
+            cycle_attempts=n.attempts-n.retry_base
+            if cycle_attempts>=max_attempts:
+                n.status='failed'; n.terminal_at=now(); continue
+            n.attempts+=1; n.last_attempt_at=now()
             try:
                 if n.dedupe_key and n.dedupe_key.startswith('event-change:'):
                     from app.bot.keyboards import approval_keyboard
                     await bot.send_message(n.recipient_id,n.text[:3900],reply_markup=approval_keyboard(int(n.dedupe_key.split(':')[1])))
                 else:
                     await bot.send_message(n.recipient_id,n.text[:3900])
-            except Exception:
-                n.attempts+=1; n.due_at=now()+timedelta(seconds=min(300,15*2**n.attempts))
-                if rule and rule.recurrence=='once' and n.attempts>=5: rule.active=False
+            except Exception as exc:
+                if cycle_attempts+1>=max_attempts:
+                    n.status='failed'; n.terminal_at=now()
+                else:
+                    delay=max(min(300,15*2**(cycle_attempts+1)),getattr(exc,'retry_after',0) or 0)
+                    n.due_at=now()+timedelta(seconds=delay)
+                # Failed one-off rules remain available for explicit retry/cancellation.
             else:
-                n.sent_at=now()
+                n.status='sent'; n.sent_at=now(); n.terminal_at=n.sent_at
                 if rule and rule.recurrence=='once': rule.active=False
+
+
+async def purge_notifications(sessions,retention_days=90):
+    async with sessions.begin() as s:
+        await s.execute(delete(Notification).where(Notification.status.in_(('sent','failed','cancelled')),
+                        Notification.terminal_at<now()-timedelta(days=retention_days)))

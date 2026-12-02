@@ -1,7 +1,7 @@
 """Explicit, transactional erasure. Never exposed as an LLM tool."""
 from sqlalchemy import select, delete, or_, and_, text, func, cast, String
 from app.domain.models import (User, Family, Invite, ParentChildLink, Event, EventChange,
-    Task, TaskOccurrence, HomeworkSession, Notification, ReminderRule, ShoppingItem, DialogFlow, AgentRequest)
+    Task, TaskOccurrence, TaskComment, HomeworkSession, Notification, ReminderRule, ShoppingItem, DialogFlow, AgentRequest)
 from app.domain.services import require
 
 
@@ -44,7 +44,8 @@ async def erase(s, uid, mode, expected_family, expected_members):
         def related(kinds, subquery):
             return and_(kind.in_(kinds),ident.in_(select(cast(subquery.subquery().c.id,String))))
         await s.execute(delete(Notification).where(Notification.recipient_id.in_(members),or_(
-            Notification.recipient_id.in_(ids),related(('task','done','confirm'),occurrence_ids),
+            Notification.recipient_id.in_(ids),Notification.subject_child_id.in_(ids),related(('task','done','confirm','task-comment'),occurrence_ids),
+            and_(kind=='task-comment',func.split_part(Notification.dedupe_key,':',3).in_(select(cast(TaskComment.id,String)).where(TaskComment.parent_id.in_(ids)))),
             related(('event',),event_ids),related(('event-change','event-change-result'),change_ids),
             related(('homework',),homework_ids))))
         await s.execute(delete(Invite).where(Invite.family_id==fid,Invite.creator_id.in_(ids)))

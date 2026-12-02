@@ -1,6 +1,6 @@
 from uuid import uuid4
 from datetime import datetime, date, timezone
-from sqlalchemy import BigInteger, String, Text, ForeignKey, DateTime, Date, Integer, Boolean, JSON, UniqueConstraint, Index, text
+from sqlalchemy import BigInteger, String, Text, ForeignKey, DateTime, Date, Integer, Boolean, JSON, UniqueConstraint, Index, CheckConstraint, text, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 def now(): return datetime.now(timezone.utc)
@@ -70,6 +70,16 @@ class TaskOccurrence(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+class TaskComment(Base):
+    __tablename__ = 'task_comments'
+    __table_args__ = (UniqueConstraint('parent_id','source_message_id',name='uq_task_comment_source'),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    occurrence_id: Mapped[int] = mapped_column(ForeignKey('task_occurrences.id', ondelete='CASCADE'), index=True)
+    parent_id: Mapped[int] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'))
+    source_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    text: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
 class ShoppingItem(Base):
     __tablename__ = 'shopping_items'
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -92,7 +102,7 @@ class HomeworkSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 class Notification(Base):
     __tablename__ = 'notifications'
-    __table_args__ = (Index('ix_notifications_pending','sent_at','due_at'),)
+    __table_args__ = (Index('ix_notifications_status_due','status','due_at'), Index('ix_notifications_subject_created','subject_child_id','created_at'), Index('ix_notifications_terminal','terminal_at'), CheckConstraint("status IN ('pending','sent','failed','cancelled')",name='ck_notification_status'),)
     id: Mapped[int] = mapped_column(primary_key=True)
     recipient_id: Mapped[int] = mapped_column(ForeignKey('users.id'))
     text: Mapped[str] = mapped_column(Text)
@@ -100,6 +110,13 @@ class Notification(Base):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     dedupe_key: Mapped[str | None] = mapped_column(String(160), unique=True, nullable=True)
+    kind: Mapped[str] = mapped_column(String(32), default='other', server_default='other')
+    status: Mapped[str] = mapped_column(String(16), default='pending', server_default='pending')
+    subject_child_id: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, server_default=func.now())
+    terminal_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    retry_base: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
 class EventChange(Base):
     __tablename__ = 'event_changes'
     id: Mapped[int] = mapped_column(primary_key=True)

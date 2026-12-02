@@ -2,7 +2,7 @@ import hashlib
 import secrets
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
-from sqlalchemy import select, or_, and_, func, delete
+from sqlalchemy import select, or_, and_, func, delete, update
 from sqlalchemy.dialects.postgresql import insert
 from app.domain.models import *
 from app.security import valid_city
@@ -25,21 +25,24 @@ def matches(task, day):
     if day < task.start_date: return False
     return {'once': day == task.start_date, 'daily': True, 'weekly': day.weekday() == task.start_date.weekday(), 'weekdays': day.weekday() in task.weekdays}.get(task.recurrence, False)
 
-async def enqueue(s, recipient, message, due=None, key=None):
+async def enqueue(s, recipient, message, due=None, key=None, *, kind='other', child_id=None):
+    values=dict(recipient_id=recipient,text=message,due_at=due or now(),dedupe_key=key,
+                attempts=0,kind=kind,subject_child_id=child_id,status='pending')
     if key:
-        await s.execute(insert(Notification).values(recipient_id=recipient, text=message, due_at=due or now(), dedupe_key=key, attempts=0).on_conflict_do_nothing(index_elements=['dedupe_key']))
-    else: s.add(Notification(recipient_id=recipient,text=message,due_at=due or now()))
+        await s.execute(insert(Notification).values(**values).on_conflict_do_nothing(index_elements=['dedupe_key']))
+    else: s.add(Notification(**values))
 
 async def cancel_pending(s,key,*,prefix=False):
     match=Notification.dedupe_key.startswith(key) if prefix else Notification.dedupe_key==key
-    await s.execute(delete(Notification).where(match,Notification.sent_at.is_(None),Notification.attempts<5))
+    await s.execute(update(Notification).where(match,Notification.status.in_(('pending','failed')))
+                    .values(status='cancelled',terminal_at=now()))
 
 async def materialize(s, task, family, day):
     if not task.active or not matches(task,day): return
     due = datetime.combine(day,time.fromisoformat(task.local_time),ZoneInfo(family.timezone)).astimezone(timezone.utc)
     oid = (await s.execute(insert(TaskOccurrence).values(task_id=task.id,day=day,due_at=due,status='missed' if task.recurrence!='once' and day<datetime.now(ZoneInfo(family.timezone)).date() else 'active').on_conflict_do_nothing(index_elements=['task_id','day']).returning(TaskOccurrence.id))).scalar_one_or_none()
     if oid and task.reminder_minutes and due > now():
-        await enqueue(s,task.child_id,f'🐰 Поручение #{oid}: {task.description}',max(now(),due-timedelta(minutes=task.reminder_minutes)),f'task:{oid}')
+        await enqueue(s,task.child_id,f'🐰 Поручение #{oid}: {task.description}',max(now(),due-timedelta(minutes=task.reminder_minutes)),f'task:{oid}',kind='task_reminder',child_id=task.child_id)
 
 async def recover_task(s,task,family,today,days):
     if task.recurrence=='once':
@@ -59,7 +62,11 @@ async def recover_task(s,task,family,today,days):
 async def finish_event_change(s,c,status):
     c.status=status
     labels={'approved':'подтвержден','rejected':'отклонен','expired':'истек','stale':'устарел'}
-    await enqueue(s,c.requester_id,f'Запрос №{c.id}: {labels[status]}.',key=f'event-change-result:{c.id}')
+    await cancel_pending(s,f'event-change:{c.id}')
+    requester=await s.get(User,c.requester_id)
+    event=await s.get(Event,c.event_id)
+    child_id=requester.id if requester and requester.role=='child' else event.child_id if event else None
+    await enqueue(s,c.requester_id,f'Запрос №{c.id}: {labels[status]}.',key=f'event-change-result:{c.id}',kind='calendar_result',child_id=child_id)
     rows=(await s.scalars(select(DialogFlow).where(DialogFlow.event_change_id==c.id,DialogFlow.status=='CONFIRMATION_REQUIRED').with_for_update())).all()
     for row in rows:
         row.status='COMPLETED' if status=='approved' else 'FAILED'; row.active=False
@@ -222,14 +229,28 @@ class Services:
         if o.status=='done' or o.status=='confirmed': return {'id':oid,'status':o.status}
         require(o.status=='active' and (t.recurrence=='once' or o.day==self.today),'Срок регулярного поручения прошел.'); o.status='done'; o.completed_at=now()
         await cancel_pending(self.s,f'task:{oid}')
-        for pid in await self.parents(): await enqueue(self.s,pid,f'🐰 Выполнено #{oid}: {t.description}. {o.completed_at.astimezone(ZoneInfo(self.f.timezone)):%H:%M}. /confirm {oid}',key=f'done:{oid}:{pid}')
+        for pid in await self.parents(): await enqueue(self.s,pid,f'🐰 Выполнено #{oid}: {t.description}. {o.completed_at.astimezone(ZoneInfo(self.f.timezone)):%H:%M}. /confirm {oid}',key=f'done:{oid}:{pid}',kind='task_done' if t.recurrence=='once' else 'recurring_done',child_id=t.child_id)
         return {'id':oid,'status':o.status}
     async def confirm(self,oid,comment=''):
         self.parent(); o,t=await self.occurrence(oid); require(o.status in ('done','confirmed'),'Школьник еще не отметил выполнение.')
         if o.status=='confirmed': return {'id':oid,'status':o.status}
         o.status='confirmed'; o.confirmed_at=now(); o.comment=comment[:500]
-        await enqueue(self.s,t.child_id,f'✅ Родитель подтвердил: {t.description}. {o.comment}',key=f'confirm:{oid}')
+        await enqueue(self.s,t.child_id,f'✅ Родитель подтвердил: {t.description}. {o.comment}',key=f'confirm:{oid}',kind='task_confirmed',child_id=t.child_id)
         return {'id':oid,'status':o.status}
+    async def comment_task(self,oid,comment,*,source_message_id=None):
+        self.parent(); o,t=await self.occurrence(oid)
+        require(isinstance(comment,str) and 1<=len(comment.strip())<=500,'Комментарий: от 1 до 500 символов.')
+        if source_message_id is not None:
+            existing=await self.s.scalar(select(TaskComment).where(TaskComment.parent_id==self.u.id,
+                TaskComment.source_message_id==source_message_id))
+            if existing:
+                require(existing.occurrence_id==oid and existing.text==comment.strip(),'Повтор команды отличается от исходной.','conflict')
+                return {'id':oid,'status':'commented'}
+        row=TaskComment(occurrence_id=o.id,parent_id=self.u.id,text=comment.strip(),source_message_id=source_message_id)
+        self.s.add(row); await self.s.flush()
+        await enqueue(self.s,t.child_id,f'💬 Комментарий к поручению #{oid}: {t.description}\n{row.text}',
+                      key=f'task-comment:{oid}:{row.id}',kind='task_comment',child_id=t.child_id)
+        return {'id':oid,'status':'commented'}
     async def skip(self,oid):
         self.parent(); o,t=await self.occurrence(oid); require(o.status=='active'); o.status='skipped'; await cancel_pending(self.s,f'task:{oid}')
         return {'id':oid,'status':o.status}
@@ -240,7 +261,7 @@ class Services:
         from sqlalchemy import update
         ids=(await self.s.scalars(update(TaskOccurrence).where(TaskOccurrence.task_id==t.id,TaskOccurrence.status=='active').values(status='cancelled').returning(TaskOccurrence.id))).all()
         if ids:
-            await self.s.execute(delete(Notification).where(Notification.dedupe_key.in_([f'task:{oid}' for oid in ids]),Notification.sent_at.is_(None),Notification.attempts<5))
+            await self.s.execute(update(Notification).where(Notification.dedupe_key.in_([f'task:{oid}' for oid in ids]),Notification.status.in_(('pending','failed'))).values(status='cancelled',terminal_at=now()))
         return {'task_id':task_id,'active':False}
     async def change_recurrence(self,task_id,recurrence,weekdays=None):
         self.parent(); t=await self.s.get(Task,task_id,with_for_update=True); require(t and t.family_id==self.f.id); await self.linked_child(t.child_id)
@@ -288,7 +309,7 @@ class Services:
         elif not x.purchased:
             x.purchased=True
             if self.u.role=='child':
-                for pid in await self.parents(): await enqueue(self.s,pid,f'🛒 Куплено: {x.title}',key=f'shop:{x.id}:{pid}')
+                for pid in await self.parents(): await enqueue(self.s,pid,f'🛒 Куплено: {x.title}',key=f'shop:{x.id}:{pid}',kind='shopping_done',child_id=self.u.id)
         return {'id':item_id,'action':action}
     async def events(self,day,days=1,calendar='both',child_id=None):
         require(1<=days<=7 and calendar in ('both','school','family')); start=local_dt(day+'T00:00',self.f.timezone); end=local_dt((date.fromisoformat(day)+timedelta(days=days)).isoformat()+'T00:00',self.f.timezone)
@@ -349,7 +370,7 @@ class Services:
                     expected_version=e.version,expires_at=now()+timedelta(hours=approval_hours)); self.s.add(c); await self.s.flush()
                 before=e.starts_at.astimezone(ZoneInfo(self.f.timezone)).strftime('%d.%m %H:%M')
                 after=dt.astimezone(ZoneInfo(self.f.timezone)).strftime('%d.%m %H:%M') if dt else 'отмена'
-                await enqueue(self.s,creator.id,f'Запрос №{c.id}: «{e.title}»\nБыло: {before}\nБудет: {after}\n/approve {c.id} или /reject {c.id}',key=f'event-change:{c.id}')
+                await enqueue(self.s,creator.id,f'Запрос №{c.id}: «{e.title}»\nБыло: {before}\nБудет: {after}\n/approve {c.id} или /reject {c.id}',key=f'event-change:{c.id}',kind='calendar_request',child_id=self.u.id if self.u.role=='child' else e.child_id)
             return {'pending_approval':c.id,'title':e.title,'expires_at':c.expires_at.isoformat()}
         if action=='cancel': e.cancelled=True
         else: e.starts_at=dt
@@ -387,7 +408,7 @@ class Services:
         local=due.astimezone(ZoneInfo(self.f.timezone))
         r=ReminderRule(user_id=self.u.id,title=title[:400],start_date=local.date(),local_time=local.strftime('%H:%M'),recurrence='once',weekdays=[],once_at=due)
         self.s.add(r); await self.s.flush()
-        await enqueue(self.s,self.u.id,'⏰ '+r.title,due,f'rule:{r.id}:{r.start_date}:{r.version}')
+        await enqueue(self.s,self.u.id,'⏰ '+r.title,due,f'rule:{r.id}:{r.start_date}:{r.version}',kind='personal_reminder',child_id=self.u.id if self.u.role=='child' else None)
         return {'id':r.id,'scheduled':local.isoformat()}
     async def recurring_reminder(self,title,day,clock,recurrence='daily',weekdays=None):
         start=date.fromisoformat(day); require(len(clock)==5); time.fromisoformat(clock); require(start>=self.today)
@@ -409,7 +430,7 @@ class Services:
         await cancel_pending(self.s,f'rule:{r.id}:',prefix=True)
         r.title=title[:400]; r.start_date=start; r.local_time=clock; r.recurrence=recurrence; r.weekdays=weekdays or []; r.version+=1
         r.once_at=due if recurrence=='once' else None
-        if r.once_at: await enqueue(self.s,self.u.id,'⏰ '+r.title,due,f'rule:{r.id}:{r.start_date}:{r.version}')
+        if r.once_at: await enqueue(self.s,self.u.id,'⏰ '+r.title,due,f'rule:{r.id}:{r.start_date}:{r.version}',kind='personal_reminder',child_id=self.u.id if self.u.role=='child' else None)
         return {'id':r.id,'title':r.title,'recurrence':r.recurrence}
     async def cancel_reminder(self,rule_id):
         r=await self.reminder_target(rule_id); r.active=False
@@ -417,8 +438,22 @@ class Services:
         return {'id':rule_id,'active':False}
     async def city(self,city):
         self.parent(); require(valid_city(city),'Укажите только название города, без адреса и координат.'); self.f.city=city.strip(); return {'city':self.f.city}
-    async def reports(self,child_id=None):
+    async def reports(self,child_id=None,start=None,end=None,period='week'):
         self.parent(); cid=await self.target(child_id)
-        rows=(await self.s.execute(select(TaskOccurrence,Task).join(Task).where(Task.child_id==cid,Task.family_id==self.f.id).order_by(TaskOccurrence.id.desc()).limit(20))).all()
-        sessions=(await self.s.scalars(select(HomeworkSession).where(HomeworkSession.child_id==cid,HomeworkSession.status=='COMPLETED',HomeworkSession.result.is_not(None)).order_by(HomeworkSession.id.desc()).limit(10))).all()
-        return {'tasks':[{'id':o.id,'description':t.description,'status':o.status,'day':str(o.day),'comment':o.comment,'completed_at':o.completed_at.astimezone(ZoneInfo(self.f.timezone)).isoformat() if o.completed_at else None,'confirmed_at':o.confirmed_at.astimezone(ZoneInfo(self.f.timezone)).isoformat() if o.confirmed_at else None} for o,t in rows], 'homework':[{'id':x.id,'topic':x.topic,'subject':x.subject,'questions':[{'question':q['question']} for q in x.questions],'answers':x.answers or [],'result':x.result,'date':(x.completed_at or x.created_at).astimezone(ZoneInfo(self.f.timezone)).isoformat(),'completion_time_known':x.completed_at is not None} for x in sessions]}
+        from app.domain.reporting import build_report
+        return await build_report(self,cid,start,end,period)
+    async def notifications(self,status=None,page=1):
+        from app.domain.reporting import notification_row
+        require(status is None or status in ('pending','sent','failed','cancelled'),'Неизвестный статус уведомления.')
+        require(1<=page<=1000,'Номер страницы от 1 до 1000.')
+        query=select(Notification).where(Notification.recipient_id==self.u.id)
+        if status: query=query.where(Notification.status==status)
+        rows=(await self.s.scalars(query.order_by(Notification.created_at.desc(),Notification.id.desc()).offset((page-1)*30).limit(30))).all()
+        return [notification_row(n,ZoneInfo(self.f.timezone)) for n in rows]
+    async def retry_notification(self,notification_id):
+        n=await self.s.scalar(select(Notification).where(Notification.id==notification_id,
+            Notification.recipient_id==self.u.id).with_for_update())
+        require(n,'Уведомление не найдено.','not_found')
+        require(n.status=='failed','Повтор доступен только для недоставленного уведомления.','conflict')
+        n.status='pending'; n.terminal_at=None; n.retry_base=n.attempts; n.due_at=now()
+        return 'Уведомление поставлено в очередь. Актуальность будет проверена перед отправкой.'

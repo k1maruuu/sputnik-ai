@@ -151,7 +151,7 @@ class Tutor:
         parts=report_parts(x.topic,x.subject,x.completed_at.astimezone(ZoneInfo(svc.f.timezone)).isoformat(),x.questions,answers,x.result)
         for pid in await svc.parents():
             for i,part in enumerate(parts):
-                await enqueue(svc.s,pid,f'📚 Сессия №{x.id} · {i+1}/{len(parts)}\n'+part,key=f'homework:{x.id}:{pid}:{i}')
+                await enqueue(svc.s,pid,f'📚 Сессия №{x.id} · {i+1}/{len(parts)}\n'+part,key=f'homework:{x.id}:{pid}:{i}',kind='homework_report',child_id=svc.u.id)
         return x.result
 
 

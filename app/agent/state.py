@@ -98,10 +98,10 @@ class Flows:
         elif field in ('oid','task_id'):
             ids=await self.child_ids(svc)
             if field=='oid':
-                allowed=['done','confirmed'] if name=='confirm_task' else ['active']
+                allowed=['active','done','confirmed','missed','skipped','cancelled'] if name=='comment_task' else ['done','confirmed'] if name=='confirm_task' else ['active']
                 q=select(TaskOccurrence,Task).join(Task).where(Task.family_id==svc.f.id,Task.child_id.in_(ids),
                     TaskOccurrence.status.in_(allowed))
-                if name!='confirm_task': q=q.where(Task.active.is_(True))
+                if name not in ('confirm_task','comment_task'): q=q.where(Task.active.is_(True))
                 if name=='mark_task_done':
                     await svc.tasks()
                     q=q.where(TaskOccurrence.day<=svc.today,or_(Task.recurrence=='once',TaskOccurrence.day==svc.today))

@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
-from app.domain.models import HomeworkSession, Notification, Family, User, ParentChildLink, Task, TaskOccurrence
+from app.domain.models import HomeworkSession, Notification, Family, User, ParentChildLink, Task, TaskOccurrence, TaskComment
 from app.domain.services import Services, DomainError
 from app.domain.tutor import Tutor, Lesson, Evaluation, report_parts
 from app.agent.tools import Registry, TOOLS, HUMAN_ONLY
@@ -28,7 +28,7 @@ class AsyncFacade:
 @pytest.fixture
 def setup():
     engine=create_engine('sqlite://')
-    for cls in (Family,User,ParentChildLink,HomeworkSession,Notification,Task,TaskOccurrence): cls.__table__.create(engine)
+    for cls in (Family,User,ParentChildLink,HomeworkSession,Notification,Task,TaskOccurrence,TaskComment): cls.__table__.create(engine)
     with Session(engine,expire_on_commit=False) as db:
         f=Family(id=1,city='Якутск',timezone='Asia/Yakutsk'); other=Family(id=2,city='Якутск',timezone='Asia/Yakutsk')
         child=User(id=11,family_id=1,role='child',name='Synthetic',grade=6); parent=User(id=12,family_id=1,role='parent',name='Synthetic'); parent2=User(id=13,family_id=1,role='parent',name='Synthetic'); outsider=User(id=21,family_id=2,role='child',name='Synthetic')

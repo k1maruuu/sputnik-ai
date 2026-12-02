@@ -27,6 +27,9 @@ class Args(BaseModel):
             raise ValueError('Укажите новое время')
         if getattr(self,'action',None)=='cancel' and getattr(self,'new_time',None) is not None:
             raise ValueError('При отмене новое время не нужно')
+        if getattr(self,'period',None)=='custom' or getattr(self,'start',None) or getattr(self,'end',None):
+            if not getattr(self,'start',None) or not getattr(self,'end',None):
+                raise ValueError('Укажите обе даты отчета')
         return self
 
 def tool(name,group,description,method,roles=('parent','child'),/,**fields):
@@ -38,6 +41,7 @@ TOOLS={x.name:x for x in [
  tool('create_task','family','Создать поручение. day YYYY-MM-DD, clock HH:MM; weekdays 0=понедельник. Для повторения используй recurrence.','create_task',P,description=S,day=(Day,...),clock=(Clock,...),child_id=CHILD,recurrence=(Literal['once','daily','weekly','weekdays'],'once'),weekdays=(Weekdays|None,None),reminder=(int,Field(0,strict=True,ge=0,le=10080,description="За сколько минут напомнить; 0 — без напоминания"))),
  tool('mark_task_done','family','Отметить конкретный occurrence. Сначала получи список, при неоднозначности уточни.','done',C,oid=ID),
  tool('confirm_task','family','Подтвердить выполненное поручение','confirm',P,oid=ID,comment=(str,Field('',max_length=500))),
+ tool('comment_task','family','Оставить отдельный комментарий к поручению по ID экземпляра','comment_task',P,oid=ID,comment=(str,Field(min_length=1,max_length=500))),
  tool('skip_occurrence','family','Пропустить экземпляр','skip',P,oid=ID),
  tool('change_recurrence','family','Изменить правило повторения серии на будущее','change_recurrence',P,task_id=ID,recurrence=(Literal['daily','weekly','weekdays'],...),weekdays=(Weekdays|None,None)),
  tool('cancel_task_series','family','Отменить серию поручений','cancel_task',P,task_id=ID),
@@ -63,7 +67,7 @@ TOOLS={x.name:x for x in [
  tool('delete_diary_entry','calendar','Удалить запись дневника по diary_id','delete_diary',P,entry_id=ID),
  tool('get_weather','calendar','Прогноз по городу профиля, day YYYY-MM-DD','weather',day=(Day|None,None)),
  tool('set_city','family','Изменить город семейного профиля','city',P,city=S),
- tool('get_reports','family','Отчеты по связанному ребенку','reports',P,child_id=CHILD),
+ tool('get_reports','family','Отчеты по связанному ребенку за последние 7 дней по умолчанию; day/week/month или start и end YYYY-MM-DD','reports',P,child_id=CHILD,start=(Day|None,None),end=(Day|None,None),period=(Literal['day','week','month','custom'],'week')),
  tool('explain_homework_topic','tutor','Объяснить тему и создать учебную сессию; вопросы выдаются после явной готовности ученика','lesson',C,topic=S,subject=(str,Field('',max_length=100)),count=(int,Field(3,strict=True,ge=2,le=5))),
  tool('get_pending_questions','tutor','Получить список своих незавершенных учебных сессий; продолжение через /study_resume ID','pending',C),
  tool('evaluate_control_answers','tutor','Проверить только сохраненные ответы по session_id. Доступно после ответов на все вопросы.','evaluate',C,session_id=ID),

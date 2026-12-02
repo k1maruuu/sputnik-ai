@@ -19,7 +19,7 @@ ROLE_NAMES = {'parent': 'Родитель', 'child': 'Школьник'}
 CALENDAR_NAMES = {'family': 'Семья', 'school': 'Школа'}
 TASK_STATUSES = {
     'active': 'В работе', 'done': 'Выполнено',
-    'confirmed': 'Подтверждено', 'skipped': 'Пропущено', 'missed':'Просрочено', 'cancelled':'Отменено',
+    'confirmed': 'Подтверждено', 'skipped': 'Пропущено', 'missed':'Просрочено', 'cancelled':'Отменено', 'commented':'Комментарий отправлен в очередь',
 }
 MONTHS = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
           'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря')
@@ -61,10 +61,10 @@ HELP_SCREEN = Text(
     '\n\n', Bold('Семья и поручения'), '\n/register_parent — создать семью\n',
     '/join КОД КЛАСС — войти по приглашению\n/done ID — отметить выполнение',
     '\n\n', Bold('Родителю'), '\n/invite — пригласить школьника\n/invite_parent — пригласить родителя\n',
-    '/invites — активные приглашения · /revoke_invite ID — отозвать\n/children — список школьников\n/reports — отчёты\n/confirm ID комментарий — подтвердить поручение\n',
+    '/invites — активные приглашения · /revoke_invite ID — отозвать\n/children — список школьников\n/reports [ID школьника] [day|week|month|custom ДАТА ДАТА] — отчёты\n/confirm ID комментарий — подтвердить поручение\n/comment ID текст — отдельный комментарий\n',
     '/approve ID или /reject ID — ответить на запрос по календарю\nДля учебника отправьте PDF.',
     '\n\n', Bold('Незавершенные действия'), '\n/resume — продолжить · /pause — отложить\n/cancel — отменить · /new запрос — начать новый',
-    '\n\n', Bold('Настройки'), '\n/voice — озвучивание\n/forget — очистить контекст диалога\n/delete_account — удалить аккаунт\n/delete_family — удалить семью (последний родитель)',
+    '\n\n', Bold('Настройки'), '\n/notifications — мои уведомления\n/retry_notification ID — повторить неудачную доставку\n/voice — озвучивание\n/forget — очистить контекст диалога\n/delete_account — удалить аккаунт\n/delete_family — удалить семью (последний родитель)',
 )
 HOMEWORK_SCREEN = Text(
     Bold('📚 Помощь с уроками'), '\n\nНапиши тему, которую хочешь разобрать.',
@@ -167,20 +167,27 @@ def action_screen(result):
     labels = {
         'done': '✅ Поручение выполнено', 'confirmed': '✅ Поручение подтверждено',
         'approved': '✅ Запрос одобрен', 'rejected': 'Запрос отклонён',
-        'expired': 'Срок согласования истёк', 'stale': 'Запрос устарел', 'pending': 'Ожидается согласование',
+        'commented': 'Комментарий сохранен, уведомление в очереди', 'expired': 'Срок согласования истёк', 'stale': 'Запрос устарел', 'pending': 'Ожидается согласование',
     }
     return [Text(Bold(labels.get(result['status'],result['status'])), '\n', Italic(f"№{result['id']}"))]
 
 
 def reports_screen(report):
-    blocks = [Text(Bold(REPORTS)), Text(Bold('Поручения'))]
+    blocks = [Text(Bold(REPORTS))]
+    if report.get('period'):
+        period=report['period']; blocks.append(Text(f'{period["start"]} — {period["end"]}', '\n/reports day · /reports week · /reports month\n/reports custom YYYY-MM-DD YYYY-MM-DD'))
+    blocks.append(Text(Bold('Поручения')))
     if not report['tasks']:
         blocks.append(Text('Пока нет поручений.'))
     for task in report['tasks']:
         day = date.fromisoformat(task['day']).strftime('%d.%m.%Y')
         status = TASK_STATUSES.get(task['status'], task['status'])
         blocks.append(Text(Bold(task['description'] or 'Поручение'), '\n', Italic(f"№{task['id']} · {day} · {status}"),
-                           '\n' + task['comment'] if task['comment'] else ''))
+                           '\nВыполнено: '+task['completed_at'] if task.get('completed_at') else '',
+                           '\nПодтверждено: '+task['confirmed_at'] if task.get('confirmed_at') else '',
+                           '\nКомментарий при подтверждении: '+task['comment'] if task['comment'] else ''))
+        for c in task.get('comments',[]):
+            blocks.append(Text('Комментарий · '+c.get('author','Родитель')+' · '+c['date']+'\n'+c['text']))
 
     blocks.append(Text(Bold('Учебные сессии')))
     if not report['homework']:
@@ -201,4 +208,34 @@ def reports_screen(report):
         for i,(q,a) in enumerate(zip(session.get('questions',[]),session.get('answers',[]))):
             point=result.get('points',[])
             blocks.append(Text(Bold(f'{i+1}. '+q['question']), '\nОтвет: '+a, '\nБаллы: '+str(point[i] if i<len(point) else '—')+'/2'))
+    if 'notifications' in report:
+        blocks.extend(notifications_screen(report['notifications'], history=True))
+    if 'statistics' in report:
+        stats=report['statistics']; percent=stats['completion_percent']
+        blocks.append(Text(Bold('Регулярные поручения'),
+                           f"\nВыполнено: {stats['completed']}\nПросрочено: {stats['overdue']}\nНе выполнено в срок: {stats['missed']}\nПропущено по решению родителя: {stats['skipped']}\nОжидает срока: {stats['active']}",
+                           '\nПроцент выполнения: '+(str(percent)+'%' if percent is not None else 'нет данных'),
+                           '\nОтмененные, явно пропущенные и еще не наступившие сроки не входят в расчет.'))
+    return blocks
+
+
+def notifications_screen(rows,history=False):
+    blocks=[Text(Bold('История уведомлений' if history else 'Мои уведомления (до 30 на странице)'))]
+    labels={'pending':'Ожидает отправки','sent':'Отправлено','failed':'Не доставлено','cancelled':'Отменено'}
+    if not history: blocks.append(Text('/notifications failed — недоставленные\n/notifications failed 2 — следующая страница'))
+    if not rows: blocks.append(Text('Нет уведомлений.'))
+    kinds={'task_reminder':'Напоминание о поручении','task_done':'Разовое поручение выполнено',
+           'recurring_done':'Регулярное поручение выполнено','task_confirmed':'Подтверждение поручения',
+           'task_comment':'Комментарий родителя','shopping_done':'Покупка выполнена','homework_report':'Учебный отчет',
+           'calendar_request':'Запрос согласования','calendar_result':'Результат согласования',
+           'calendar_reminder':'Календарное напоминание','personal_reminder':'Личное напоминание'}
+    for n in rows:
+        blocks.append(Text(Bold(f"№{n['id']} · {labels.get(n['status'],n['status'])}"),
+                           '\n'+kinds.get(n.get('kind'),'Другое'),
+                           '\n'+n['text'], f"\nПопыток: {n['attempts']}",
+                           '\nСоздано: '+n['created_at'] if n.get('created_at') else '',
+                           '\nОтправлено: '+n['sent_at'] if n.get('sent_at') else '',
+                           '\nПоследняя попытка: '+n['last_attempt_at'] if n.get('last_attempt_at') else '',
+                           '\nЗавершено: '+n['terminal_at'] if n.get('terminal_at') and not n.get('sent_at') else '',
+                           '\nПовтор: /retry_notification '+str(n['id']) if n['status']=='failed' and not history else ''))
     return blocks
