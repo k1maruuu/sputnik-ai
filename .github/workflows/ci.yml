@@ -22,12 +22,8 @@ jobs:
           python -m pip install 'poetry==2.2.1'
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-      - name: Resolve or validate lock
+      - name: Validate committed lock
         run: |
-          if [ ! -f poetry.lock ]; then
-            echo '::warning::poetry.lock absent; commit the generated CI artifact before release'
-            poetry lock
-          fi
           poetry check --lock
           poetry install --no-root
       - name: Static analysis and formatting
