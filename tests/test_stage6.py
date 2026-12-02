@@ -168,3 +168,46 @@ async def test_shopping_and_calendar_notifications(family,monkeypatch):
     result=db.scalar(select(Notification).where(Notification.kind=='calendar_result'))
     assert result.recipient_id==c.u.id and result.subject_child_id==c.u.id
     assert 'подтвержден' in result.text
+
+
+async def test_stage9_saved_child_and_explicit_override(family):
+    db,s,p,p2,c,stranger=family
+    other=User(id=14,family_id=1,role='child',name='Synthetic',grade=5)
+    db.add_all([other,ParentChildLink(parent_id=p.u.id,child_id=other.id)]); db.flush()
+    with pytest.raises(DomainError): await p.target()
+    await p.select_child(other.public_id)
+    db.commit(); db.expire_all()
+    assert await p.target()==other.id
+    assert await p.target(c.u.public_id)==c.u.id
+    assert await p2.target()==c.u.id
+    with pytest.raises(DomainError): await stranger.select_child(other.public_id)
+    with pytest.raises(DomainError): await c.select_child(other.public_id)
+    await p.select_child(None)
+    with pytest.raises(DomainError): await p.target()
+
+
+async def test_stage9_rework_history_version_and_notifications(family):
+    db,s,p,p2,c,stranger=family
+    task=await p.create_task('Synthetic',str(p.today),'23:59',recurrence='daily')
+    oid=db.scalar(select(TaskOccurrence.id).where(TaskOccurrence.task_id==task['task_id']))
+    await c.done(oid,attempt=0)
+    with pytest.raises(DomainError): await stranger.reject_task(oid,0,'Чужое поручение')
+    with pytest.raises(DomainError): await p.reject_task(oid,0,'   ')
+    assert (await p.review_tasks())[0]['attempt']==0
+    assert (await p.reject_task(oid,0,'Доделай'))['status']=='active'
+    db.flush()
+    assert db.get(TaskOccurrence,oid).attempt==1
+    assert db.scalar(select(TaskComment.text)).endswith('Доделай')
+    with pytest.raises(DomainError): await p2.reject_task(oid,0,'Старая кнопка')
+    with pytest.raises(DomainError): await c.done(oid,attempt=0)
+    with pytest.raises(DomainError): await p.confirm(oid,attempt=0)
+    await c.done(oid,attempt=1); await c.done(oid,attempt=1)
+    with pytest.raises(DomainError): await p.confirm(oid,attempt=0)
+    await p.confirm(oid,attempt=1)
+    db.flush()
+    notes=db.scalars(select(Notification)).all()
+    assert len([n for n in notes if n.dedupe_key.startswith(f'done:{oid}:')])==4
+    assert len([n for n in notes if n.status=='cancelled'])==2
+    assert len([n for n in notes if n.dedupe_key.startswith('rework:')])==1
+    report=await p.reports(period='day')
+    assert report['tasks'][0]['attempt']==1 and report['tasks'][0]['comments']

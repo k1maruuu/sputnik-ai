@@ -81,7 +81,7 @@ class Agent:
                             if direct_tool:
                                 name,args=direct_tool[:2]
                                 query=direct_tool[2] if len(direct_tool)>2 else ''
-                                if name not in ('get_tasks','get_reports','mark_task_done','explain_homework_topic'):
+                                if name not in ('get_tasks','get_reports','mark_task_done','explain_homework_topic','add_shopping_items'):
                                     raise DomainError('Недоступная команда.','forbidden')
                                 async def direct():
                                     pending,validated=await self.flows.prepare(svc,name,args,query=query)

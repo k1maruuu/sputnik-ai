@@ -104,9 +104,9 @@ class Flows:
                 if name not in ('confirm_task','comment_task'): q=q.where(Task.active.is_(True))
                 if name=='mark_task_done':
                     await svc.tasks()
-                    q=q.where(TaskOccurrence.day<=svc.today,or_(Task.recurrence=='once',TaskOccurrence.day==svc.today))
+                    q=q.where(TaskOccurrence.day<=svc.today,or_(Task.recurrence=='once',TaskOccurrence.day==svc.today,TaskOccurrence.attempt>0))
                 data=(await svc.s.execute(q.order_by(TaskOccurrence.due_at,TaskOccurrence.id).limit(101))).all()
-                rows=[{'value':o.id,'label':f'{t.description} · {o.day} · #{o.id}'} for o,t in data]
+                rows=[{'value':o.id,'label':f'{t.description} · {o.day} · #{o.id}','attempt':o.attempt} for o,t in data]
             else:
                 data=(await svc.s.scalars(select(Task).where(Task.family_id==svc.f.id,Task.child_id.in_(ids),Task.active.is_(True)).order_by(Task.id).limit(101))).all()
                 rows=[{'value':x.id,'label':f'{x.description} · #{x.id}'} for x in data]
@@ -164,7 +164,7 @@ class Flows:
             require(o.status in ('done','confirmed') if name=='confirm_task' else o.status=='active','Статус поручения изменился.','conflict')
             label='Подтвердить выполнение' if name=='confirm_task' else 'Пропустить экземпляр'
             if name=='confirm_task' and args.get('comment'): label+=f' с комментарием «{args["comment"]}»'
-            return stable_id(o.id,o.status,t.id,t.description,t.active),f'{label}: «{t.description}» ({o.day})?'
+            return stable_id(o.id,o.status,o.attempt,t.id,t.description,t.active),f'{label}: «{t.description}» ({o.day})?'
         if name=='set_city':
             svc.parent(); require(valid_city(args['city']),'Укажите только название города.')
             return stable_id(svc.f.id,svc.f.city),f'Изменить город семьи с «{svc.f.city}» на «{args["city"]}»?'
@@ -189,10 +189,12 @@ class Flows:
             field=missing_slot(name,args) or field
         if forced:
             require(forced in PROMPTS and forced in t.schema.model_fields,'Нельзя уточнить такой параметр.','validation_error')
-        # Required child is inferred only when exactly one linked child exists.
+        # Respect explicit IDs; otherwise use a verified saved selection or the sole child.
         if not field and svc.u.role=='parent' and args.get('child_id') is None and (name in ('create_task','create_task_after_school','get_school_plan','get_tasks','get_reports','get_diary_schedule','get_homework','save_diary_lesson','save_diary_homework') or name=='create_calendar_event' and args.get('calendar','family')=='school'):
             children=await svc.children()
-            if len(children)!=1: field='child_id'
+            selected=getattr(svc.u,'selected_child',None)
+            if selected and any(x['id']==selected for x in children): args={**args,'child_id':selected}
+            elif len(children)!=1: field='child_id'
             else: args={**args,'child_id':children[0]['id']}
         question=None
         if not field and name in ('create_task_after_school','prepare_diary_lesson'):
@@ -336,6 +338,11 @@ class Flows:
             name=p['tool']; active.status=EXECUTING; touch(active)
             try:
                 async with svc.s.begin_nested():
+                    if name=='mark_task_done' and p.get('field')=='oid':
+                        selected=next((x for x in p.get('choices',[]) if x['value']==args.get('oid')),None)
+                        if selected:
+                            occurrence,_=await svc.occurrence(args['oid'])
+                            require(occurrence.attempt==selected.get('attempt',0),'Поручение возвращено на доработку. Выберите его заново.','conflict')
                     pending,validated=await self.prepare(svc,name,args,row=active,confirmed=confirmed,small_tutor=p.get('small_tutor',False))
                     if pending: return {**pending,'final_status':'waiting'}
                     token=simple_tutor_context.set(bool(p.get('small_tutor') and TOOLS[name].group=='tutor'))

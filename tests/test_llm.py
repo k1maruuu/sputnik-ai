@@ -115,3 +115,31 @@ async def test_real_domain_schema_probe_no_database():
         await domain_probe(llm,llm.settings.router_model,'get_calendar_events','test',{'day':'2030-01-02','calendar':'family'},{'probe_marker':'DEMO_MARKER'})
         assert len(requests)==2
     finally: await llm.client.aclose()
+
+
+async def test_stage9_ogg_to_gigaasr_and_speech_with_mock_transport(monkeypatch):
+    import asyncio, io, shutil, wave
+    from app.domain.services import DomainError
+    if not shutil.which('ffmpeg'): pytest.skip('ffmpeg not installed')
+    # Synthetic silence is just an audio container fixture, not real recognition.
+    proc=await asyncio.create_subprocess_exec('ffmpeg','-nostdin','-loglevel','error','-f','lavfi','-i','anullsrc=r=48000:cl=mono','-t','0.2','-c:a','libopus','-f','ogg','pipe:1',stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
+    ogg,_=await proc.communicate(); assert proc.returncode==0 and ogg.startswith(b'OggS')
+    llm=LLM(settings()); out=io.BytesIO()
+    with wave.open(out,'wb') as audio:
+        audio.setnchannels(1); audio.setsampwidth(2); audio.setframerate(16000); audio.writeframes(b'\x00'*320)
+    request=AsyncMock(side_effect=[{'text':'  Тест  '},{'text':'   '},out.getvalue(),b'bad'])
+    monkeypatch.setattr(llm,'_request',request)
+    try:
+        assert await llm.transcribe(ogg)=='Тест'
+        call=request.await_args
+        assert call.args==('POST','audio/transcriptions')
+        assert call.kwargs['data']['model']==llm.settings.stt_model
+        with wave.open(io.BytesIO(call.kwargs['files']['file'][1]),'rb') as audio:
+            assert audio.getframerate()==16000 and audio.getnchannels()==1 and audio.readframes(1)
+        with pytest.raises(DomainError): await llm.transcribe(ogg)
+        with pytest.raises(DomainError): await llm.transcribe(b'')
+        assert request.await_count==2
+        assert await llm.speech('Тест')==out.getvalue()
+        assert request.await_args.kwargs['json']['model']==llm.settings.tts_model
+        with pytest.raises(DomainError): await llm.speech('Тест')
+    finally: await llm.client.aclose()

@@ -18,7 +18,7 @@ async def planned_tasks(svc, day, child_id=None):
     once_ids=[t.id for t in tasks if t.recurrence=='once']
     occurrences = (await svc.s.scalars(select(TaskOccurrence).where(
         TaskOccurrence.task_id.in_(ids), TaskOccurrence.day<=target,
-        or_(TaskOccurrence.day==target,TaskOccurrence.task_id.in_(once_ids))))).all() if ids else []
+        or_(TaskOccurrence.day==target,TaskOccurrence.task_id.in_(once_ids), (TaskOccurrence.attempt>0)&(TaskOccurrence.status=='active'))))).all() if ids else []
     existing = {(o.task_id,o.day):o for o in occurrences}
     result = []
     for task in tasks:
@@ -35,6 +35,14 @@ async def planned_tasks(svc, day, child_id=None):
         overdue=due.astimezone(timezone.utc)<now()
         if task.recurrence=='once' and d<target and not overdue: continue
         result.append({'description':task.description,'due':due.isoformat(),'overdue':overdue})
+    # Explicitly returned past recurring occurrences remain actionable until resubmitted.
+    by_id={t.id:t for t in tasks}
+    for o in occurrences:
+        if o.day>=target or o.status!='active' or not o.attempt: continue
+        task=by_id[o.task_id]
+        if task.recurrence=='once': continue
+        stamp=o.due_at; due=(stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)).astimezone(ZoneInfo(svc.f.timezone))
+        result.append({'description':task.description,'due':due.isoformat(),'overdue':due.astimezone(timezone.utc)<now()})
     return sorted(result,key=lambda x:x['due'])
 
 

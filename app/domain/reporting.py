@@ -70,7 +70,7 @@ async def build_report(svc,cid,start,end,period):
            .order_by(Notification.created_at.desc(),Notification.id.desc()))).all()
     return {'period':{'start':str(first),'end':str(last)},
             'tasks':[{'id':o.id,'description':t.description,'status':o.status,'day':str(o.day),'comment':o.comment,
-                      'comments':comments.get(o.id,[]),'completed_at':local(o.completed_at,tz),'confirmed_at':local(o.confirmed_at,tz)} for o,t in rows],
+                      'comments':comments.get(o.id,[]),'attempt':o.attempt,'completed_at':local(o.completed_at,tz),'confirmed_at':local(o.confirmed_at,tz)} for o,t in rows],
             'homework':[{'id':x.id,'topic':x.topic,'subject':x.subject,'questions':[{'question':q['question']} for q in x.questions],
                          'answers':x.answers or [],'result':x.result,'date':local(x.completed_at or x.created_at,tz),
                          'completion_time_known':x.completed_at is not None} for x in sessions],

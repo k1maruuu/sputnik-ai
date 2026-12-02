@@ -88,6 +88,7 @@ class Registry:
             return DisabledDiaryProvider()
         return self.diary
     async def calendar_events(self,svc,day,days=1,calendar='both',child_id=None):
+        child_id=child_id or await svc.selected_child()
         rows=await svc.events(day,days,calendar,child_id)
         if calendar!='family':
             from datetime import date,timedelta

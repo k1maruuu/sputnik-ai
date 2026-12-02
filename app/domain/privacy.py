@@ -1,5 +1,5 @@
 """Explicit, transactional erasure. Never exposed as an LLM tool."""
-from sqlalchemy import select, delete, or_, and_, func, cast, String
+from sqlalchemy import select, delete, update, or_, and_, func, cast, String
 from app.domain.models import (User, Family, Invite, ParentChildLink, Event, EventChange,
     Task, TaskOccurrence, TaskComment, HomeworkSession, Notification, ReminderRule, ShoppingItem, DialogFlow, AgentRequest, Document)
 from app.domain.services import require
@@ -44,7 +44,7 @@ async def erase(s, uid, mode, expected_family, expected_members):
         def related(kinds, subquery):
             return and_(kind.in_(kinds),ident.in_(select(cast(subquery.subquery().c.id,String))))
         await s.execute(delete(Notification).where(Notification.recipient_id.in_(members),or_(
-            Notification.recipient_id.in_(ids),Notification.subject_child_id.in_(ids),related(('task','done','confirm','task-comment'),occurrence_ids),
+            Notification.recipient_id.in_(ids),Notification.subject_child_id.in_(ids),related(('task','done','confirm','task-comment','rework'),occurrence_ids),
             and_(kind=='task-comment',func.split_part(Notification.dedupe_key,':',3).in_(select(cast(TaskComment.id,String)).where(TaskComment.parent_id.in_(ids)))),
             related(('event',),event_ids),related(('event-change','event-change-result'),change_ids),
             related(('homework',),homework_ids))))
@@ -61,6 +61,8 @@ async def erase(s, uid, mode, expected_family, expected_members):
         await s.execute(delete(Document).where(Document.family_id==fid))
     else:
         await s.execute(delete(Document).where(Document.family_id==fid,Document.uploader_id==uid))
+    removed_public_ids=select(User.public_id).where(User.id.in_(ids))
+    await s.execute(update(User).where(User.family_id==fid,User.selected_child.in_(removed_public_ids)).values(selected_child=None))
     await s.execute(delete(User).where(User.id.in_(ids)))
     if whole: await s.execute(delete(Family).where(Family.id==fid))
     return members

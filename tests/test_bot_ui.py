@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiogram import Bot, Dispatcher
-from aiogram.types import Chat, Message, Update, User as TelegramUser
+from aiogram.types import CallbackQuery, Chat, Message, Update, User as TelegramUser
 
 from app.bot import handlers, views
 from app.domain.models import User
@@ -29,7 +29,7 @@ def telegram(monkeypatch):
     sessions.begin.return_value.__aenter__.return_value = session
     service = SimpleNamespace(
         today=date(2026, 11, 30), f=family, tasks=AsyncMock(return_value=[]), shopping=AsyncMock(return_value=[]),
-        events=AsyncMock(return_value=[]), reports=AsyncMock(return_value={'tasks': [], 'homework': []}),
+        review_tasks=AsyncMock(return_value=[]), done=AsyncMock(return_value={'id':4,'status':'done'}), events=AsyncMock(return_value=[]), reports=AsyncMock(return_value={'tasks': [], 'homework': []}),
     )
     accounts = SimpleNamespace(register_parent=AsyncMock(), join=AsyncMock(return_value='child'))
     diary = SimpleNamespace(schedule=AsyncMock(return_value=[]))
@@ -43,6 +43,7 @@ def telegram(monkeypatch):
     monkeypatch.setattr(handlers, 'Accounts', lambda *_: accounts)
     monkeypatch.setattr(handlers, 'weather', forecast)
     monkeypatch.setattr(Message, 'answer', answer)
+    monkeypatch.setattr(CallbackQuery,'answer',AsyncMock())
     settings = SimpleNamespace(default_city=family.city, timezone='Asia/Yakutsk')
     dispatcher = Dispatcher()
     dispatcher.include_router(handlers.build_router(settings, sessions, agent, None, None, None))
@@ -55,7 +56,16 @@ def telegram(monkeypatch):
         agent.run.assert_not_awaited()
         return answer.await_args_list
 
-    return SimpleNamespace(send=send, state=state, service=service, accounts=accounts, diary=diary, forecast=forecast)
+    async def click(data, chat_id=1):
+        answer.reset_mock()
+        message=Message(message_id=7,date=datetime.now(timezone.utc),chat=Chat(id=chat_id,type='private'),from_user=TelegramUser(id=123456,is_bot=True,first_name='Bot'),text='Поручение')
+        callback=CallbackQuery(id='test',from_user=user,chat_instance='test',message=message,data=data)
+        async with Bot('123456:test_token') as bot:
+            await dispatcher.feed_update(bot,Update(update_id=2,callback_query=callback))
+        agent.run.assert_not_awaited()
+        return answer.await_args_list
+
+    return SimpleNamespace(send=send,click=click,state=state,service=service,accounts=accounts,diary=diary,forecast=forecast)
 
 
 def keyboard_labels(reply):
@@ -86,8 +96,11 @@ async def test_main_menu_for_role(telegram, role):
     telegram.state.role = role
     reply, = await telegram.send('/start')
     labels = keyboard_labels(reply)
-    assert {views.TODAY, views.TASKS, views.SHOPPING, views.HOMEWORK, views.SCHEDULE, views.WEATHER, views.HELP} <= set(labels)
+    assert {views.TODAY, views.TASKS, views.SHOPPING, views.SCHEDULE, views.WEATHER, views.HELP,views.REMINDERS,views.SETTINGS} <= set(labels)
     assert (views.REPORTS in labels) == (role == 'parent')
+    assert (views.CHILDREN in labels)==(role=='parent')
+    assert (views.BOOKS in labels)==(role=='parent')
+    assert (views.HOMEWORK in labels)==(role=='child')
 
 
 @pytest.mark.parametrize(('text', 'target'), [(views.TASKS, None), ('/tasks sample-child', 'sample-child')])
@@ -158,3 +171,24 @@ async def test_long_task_list_is_split_between_cards(telegram):
     assert len(replies) > 1
     assert all(len(reply.kwargs['text']) <= handlers.MESSAGE_LIMIT for reply in replies)
     assert sum(reply.kwargs['text'].count('До 30.11 в 19:00') for reply in replies) == 20
+
+
+async def test_done_button_uses_callback_actor_and_version(telegram):
+    telegram.state.role='child'
+    telegram.service.tasks.return_value=[{'id':4,'description':'Тест','due':'2026-11-30T19:00:00+09:00','attempt':2}]
+    reply,=await telegram.send('/done')
+    assert any(b.callback_data=='ui:done:4:2' for row in reply.kwargs['reply_markup'].inline_keyboard for b in row)
+    reply,=await telegram.click('ui:done:4:2')
+    telegram.service.done.assert_awaited_once_with(4,attempt=2)
+    assert 'выполнено' in reply.kwargs['text']
+    await telegram.click('ui:done:4:2',chat_id=99)
+    assert telegram.service.done.await_count==1
+    await telegram.click('ui:done:4:bad')
+    assert telegram.service.done.await_count==1
+
+
+def test_unicode_chunk_limit():
+    text='🐰'*4000+'текст'
+    chunks=list(handlers.split_message(text))
+    assert ''.join(chunks)==text
+    assert all(handlers.text_size(chunk)<=handlers.MESSAGE_LIMIT for chunk in chunks)

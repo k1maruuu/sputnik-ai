@@ -51,7 +51,7 @@ async def recover_task(s,task,family,today,days):
     # Old active rows become history, even if older than the recovery window.
     from sqlalchemy import update
     await s.execute(update(TaskOccurrence).where(TaskOccurrence.task_id==task.id,
-        TaskOccurrence.day<today,TaskOccurrence.status=='active').values(status='missed'))
+        TaskOccurrence.day<today,TaskOccurrence.status=='active',TaskOccurrence.attempt==0).values(status='missed'))
     start=max(task.start_date,today-timedelta(days=days))
     horizon=today+timedelta(days=max(1,(task.reminder_minutes+1439)//1440))
     existing=set((await s.scalars(select(TaskOccurrence.day).where(TaskOccurrence.task_id==task.id,TaskOccurrence.day>=start,TaskOccurrence.day<=horizon))).all())
@@ -143,13 +143,23 @@ class Services:
         self.parent()
         rows=(await self.s.scalars(select(User).join(ParentChildLink,ParentChildLink.child_id==User.id).where(ParentChildLink.parent_id==self.u.id,User.family_id==self.f.id,User.role=='child'))).all()
         return [{'id':x.public_id,'label':f'Школьник {i+1}','grade':x.grade} for i,x in enumerate(sorted(rows,key=lambda item:item.public_id))]
+    async def selected_child(self):
+        if self.u.role!='parent' or not getattr(self.u,'selected_child',None): return None
+        return self.u.selected_child if any(x['id']==self.u.selected_child for x in await self.children()) else None
+    async def select_child(self,child_id):
+        self.parent()
+        if child_id is not None: await self.target(child_id)
+        self.u.selected_child=child_id
     async def target(self,child_id=None):
         if self.u.role=='child':
             require(child_id is None or str(child_id)==self.u.public_id); return self.u.id
         self.parent()
         children=await self.children()
         if child_id is None:
-            require(len(children)==1,'Выберите школьника из списка детей.','clarification_required'); child_id=children[0]['id']
+            selected=getattr(self.u,'selected_child',None)
+            child_id=selected if any(x['id']==selected for x in children) else None
+            if child_id is None:
+                require(len(children)==1,'Выберите школьника из списка детей.','clarification_required'); child_id=children[0]['id']
         require(str(child_id) in [x['id'] for x in children]); cid=await self.s.scalar(select(User.id).where(User.public_id==child_id,User.family_id==self.f.id,User.role=='child')); require(cid is not None); return cid
     async def parents(self):
         self.child()
@@ -204,8 +214,8 @@ class Services:
         cid=await self.target(child_id)
         tasks=(await self.s.scalars(select(Task).where(Task.family_id==self.f.id,Task.child_id==cid,Task.active.is_(True)).order_by(Task.id).with_for_update())).all()
         for t in tasks: await recover_task(self.s,t,self.f,self.today,self.recovery_days)
-        rows=(await self.s.execute(select(TaskOccurrence,Task).join(Task).where(Task.family_id==self.f.id,Task.child_id==cid,Task.active.is_(True),TaskOccurrence.status=='active',TaskOccurrence.day<=self.today,or_(Task.recurrence=='once',TaskOccurrence.day==self.today)).order_by(TaskOccurrence.due_at))).all()
-        return [{'id':o.id,'description':t.description,'task_id':t.id,'due':o.due_at.astimezone(ZoneInfo(self.f.timezone)).isoformat()} for o,t in rows]
+        rows=(await self.s.execute(select(TaskOccurrence,Task).join(Task).where(Task.family_id==self.f.id,Task.child_id==cid,Task.active.is_(True),TaskOccurrence.status=='active',TaskOccurrence.day<=self.today,or_(Task.recurrence=='once',TaskOccurrence.day==self.today,TaskOccurrence.attempt>0)).order_by(TaskOccurrence.due_at))).all()
+        return [{'id':o.id,'description':t.description,'task_id':t.id,'attempt':o.attempt,'status':o.status,'due':o.due_at.astimezone(ZoneInfo(self.f.timezone)).isoformat()} for o,t in rows]
     async def create_task(self,description,day,clock,child_id=None,recurrence='once',weekdays=None,reminder=0):
         self.parent(); cid=await self.target(child_id); start=date.fromisoformat(day); require(len(clock)==5,'Время HH:MM.'); time.fromisoformat(clock)
         require(start>=self.today,'Дата не может быть в прошлом.'); require(recurrence in ('once','daily','weekly','weekdays')); require(0<=reminder<=10080)
@@ -224,19 +234,36 @@ class Services:
         await self.linked_child(t.child_id)
         o=await self.s.get(TaskOccurrence,oid,with_for_update=True,populate_existing=True)
         require(o and o.task_id==t.id,'Задание не найдено.','not_found'); return o,t
-    async def done(self,oid):
-        self.child(); o,t=await self.occurrence(oid); require(t.active and o.day<=self.today,'Задание недоступно.')
+    async def done(self,oid,attempt=None):
+        self.child(); o,t=await self.occurrence(oid); require(attempt is None or o.attempt==attempt,'Кнопка устарела. /tasks'); require(t.active and o.day<=self.today,'Задание недоступно.')
         if o.status=='done' or o.status=='confirmed': return {'id':oid,'status':o.status}
-        require(o.status=='active' and (t.recurrence=='once' or o.day==self.today),'Срок регулярного поручения прошел.'); o.status='done'; o.completed_at=now()
+        require(o.status=='active' and (t.recurrence=='once' or o.day==self.today or o.attempt>0),'Срок регулярного поручения прошел.'); o.status='done'; o.completed_at=now()
         await cancel_pending(self.s,f'task:{oid}')
-        for pid in await self.parents(): await enqueue(self.s,pid,f'🐰 Выполнено #{oid}: {t.description}. {o.completed_at.astimezone(ZoneInfo(self.f.timezone)):%H:%M}. /confirm {oid}',key=f'done:{oid}:{pid}',kind='task_done' if t.recurrence=='once' else 'recurring_done',child_id=t.child_id)
+        for pid in await self.parents(): await enqueue(self.s,pid,f'🐰 Выполнено #{oid}: {t.description}. {o.completed_at.astimezone(ZoneInfo(self.f.timezone)):%H:%M}.',key=f'done:{oid}:{pid}'+(f':{o.attempt}' if o.attempt else ''),kind='task_done' if t.recurrence=='once' else 'recurring_done',child_id=t.child_id)
         return {'id':oid,'status':o.status}
-    async def confirm(self,oid,comment=''):
-        self.parent(); o,t=await self.occurrence(oid); require(o.status in ('done','confirmed'),'Школьник еще не отметил выполнение.')
+    async def confirm(self,oid,comment='',attempt=None):
+        self.parent(); o,t=await self.occurrence(oid); require(attempt is None or o.attempt==attempt,'Кнопка устарела. /tasks'); require(o.status in ('done','confirmed'),'Школьник еще не отметил выполнение.')
         if o.status=='confirmed': return {'id':oid,'status':o.status}
         o.status='confirmed'; o.confirmed_at=now(); o.comment=comment[:500]
         await enqueue(self.s,t.child_id,f'✅ Родитель подтвердил: {t.description}. {o.comment}',key=f'confirm:{oid}',kind='task_confirmed',child_id=t.child_id)
         return {'id':oid,'status':o.status}
+    async def review_tasks(self,child_id=None):
+        self.parent(); cid=await self.target(child_id)
+        rows=(await self.s.execute(select(TaskOccurrence,Task).join(Task).where(Task.family_id==self.f.id,
+            Task.child_id==cid,TaskOccurrence.status=='done').order_by(TaskOccurrence.completed_at.desc()))).all()
+        return [{'id':o.id,'description':t.description,'attempt':o.attempt,'status':o.status,
+                 'due':o.due_at.astimezone(ZoneInfo(self.f.timezone)).isoformat()} for o,t in rows]
+    async def reject_task(self,oid,attempt,comment):
+        self.parent(); o,t=await self.occurrence(oid)
+        require(t.active and o.status=='done' and o.attempt==attempt,'Поручение уже изменилось. /tasks')
+        require(1<=len(comment.strip())<=500,'Причина: от 1 до 500 символов.')
+        self.s.add(TaskComment(occurrence_id=oid,parent_id=self.u.id,
+            text=f'Возврат на доработку (попытка {attempt+1}, выполнено {o.completed_at}): {comment.strip()}'))
+        await cancel_pending(self.s,f'done:{oid}:',prefix=True)
+        o.status='active'; o.attempt+=1; o.completed_at=None; o.confirmed_at=None; o.comment=None
+        await enqueue(self.s,t.child_id,f'Поручение #{oid} возвращено на доработку: {t.description}\n{comment.strip()}',
+                      key=f'rework:{oid}:{o.attempt}',kind='task_comment',child_id=t.child_id)
+        return {'id':oid,'status':'active'}
     async def comment_task(self,oid,comment,*,source_message_id=None):
         self.parent(); o,t=await self.occurrence(oid)
         require(isinstance(comment,str) and 1<=len(comment.strip())<=500,'Комментарий: от 1 до 500 символов.')
@@ -316,6 +343,7 @@ class Services:
         cond=[]; labels={}
         if calendar in ('both','family'): cond.append(and_(Event.calendar=='family',Event.child_id.is_(None)))
         if calendar in ('both','school'):
+            child_id=child_id or await self.selected_child()
             if self.u.role=='parent' and child_id is None:
                 labels={await self.target(x['id']):x['label'] for x in await self.children()}
                 ids=list(labels)
@@ -424,7 +452,7 @@ class Services:
         return {'id':r.id,'title':r.title,'day':str(start),'time':clock,'recurrence':'daily'}
     async def reminders(self):
         rows=(await self.s.scalars(select(ReminderRule).where(ReminderRule.user_id==self.u.id,ReminderRule.active.is_(True)).order_by(ReminderRule.id))).all()
-        return [{'id':r.id,'title':r.title,'time':r.local_time,'day':str(r.start_date),'recurrence':r.recurrence,'weekdays':r.weekdays,**({'kind':'morning_summary'} if r.morning_summary else {})} for r in rows]
+        return [{'id':r.id,'title':r.title,'time':r.local_time,'day':str(r.start_date),'recurrence':r.recurrence,'weekdays':r.weekdays,'version':r.version,**({'kind':'morning_summary'} if r.morning_summary else {})} for r in rows]
     async def reminder_target(self,rule_id):
         r=await self.s.get(ReminderRule,rule_id,with_for_update=True)
         require(r and r.user_id==self.u.id and r.active,'Напоминание не найдено.','not_found')
@@ -440,8 +468,8 @@ class Services:
         r.once_at=due if recurrence=='once' else None
         if r.once_at: await enqueue(self.s,self.u.id,'⏰ '+r.title,due,f'rule:{r.id}:{r.start_date}:{r.version}',kind='personal_reminder',child_id=self.u.id if self.u.role=='child' else None)
         return {'id':r.id,'title':r.title,'recurrence':r.recurrence}
-    async def cancel_reminder(self,rule_id):
-        r=await self.reminder_target(rule_id); r.active=False
+    async def cancel_reminder(self,rule_id,version=None):
+        r=await self.reminder_target(rule_id); require(version is None or r.version==version,'Напоминание изменилось. /reminders'); r.active=False
         await cancel_pending(self.s,f'rule:{r.id}:',prefix=True)
         return {'id':rule_id,'active':False}
     async def city(self,city):

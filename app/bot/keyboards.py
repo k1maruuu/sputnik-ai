@@ -42,3 +42,20 @@ def parse_flow_callback(data):
     match=re.fullmatch(r'f:([0-9a-f]{32}):(\d{1,10}):(confirm|reject|resume|[0-4])',data or '')
     if not match: raise ValueError('bad callback')
     return match[1],int(match[2]),match[3]
+
+
+def ui_keyboard(rows):
+    return InlineKeyboardMarkup(inline_keyboard=[[_button(label,data) for label,data in row] for row in rows]) if rows else None
+
+
+def study_keyboard(sid, status='EXPLAINING'):
+    rows=[]
+    if status=='EXPLAINING':
+        rows.extend([[('Начать проверку',f'ui:ready:{sid}')],[('Объясни по-другому',f'ui:explain:{sid}')]])
+    if status in ('EXPLAINING','QUESTIONING','EVALUATING','CREATED'):
+        rows.extend([[('Продолжить позже','ui:study_later')],[('Отменить занятие',f'ui:study_cancel:{sid}')]])
+    return ui_keyboard(rows)
+
+
+def task_review_keyboard(oid, attempt):
+    return ui_keyboard([[('Подтвердить',f'ui:confirm:{oid}:{attempt}'),('На доработку',f'ui:reject:{oid}:{attempt}')]])

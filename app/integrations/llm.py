@@ -1,5 +1,7 @@
 """Contest OpenAI-compatible transport. Never log response bodies or credentials."""
 import asyncio
+import io
+import wave
 import json
 import logging
 import time
@@ -208,6 +210,7 @@ class LLM:
         except (KeyError, TypeError, ValueError): raise LLMError('Некорректный ответ Embeddings.')
 
     async def transcribe(self,data):
+        if not data: raise DomainError('Голосовое сообщение пустое.')
         proc=await asyncio.create_subprocess_exec('ffmpeg','-nostdin','-loglevel','error','-i','pipe:0','-t','120','-ac','1','-ar','16000','-f','wav','pipe:1',stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
         try: wav,_=await asyncio.wait_for(proc.communicate(data),20)
         except (TimeoutError, asyncio.CancelledError) as exc:
@@ -216,9 +219,14 @@ class LLM:
             if isinstance(exc, asyncio.CancelledError): raise
             raise DomainError('Не удалось преобразовать аудио.')
         if proc.returncode: raise DomainError('Не удалось прочитать аудио.')
+        try:
+            with wave.open(io.BytesIO(wav),'rb') as audio:
+                if not audio.readframes(1): raise DomainError('В голосовом сообщении нет аудио.')
+        except (wave.Error,EOFError) as exc:
+            raise DomainError('Не удалось прочитать аудио.') from exc
         result=await self._request('POST','audio/transcriptions',data={'model':self.settings.stt_model},files={'file':('voice.wav',wav,'audio/wav')},timeout=self.settings.audio_timeout)
         if not isinstance(result,dict) or not isinstance(result.get('text'),str) or not result['text'].strip(): raise DomainError('Не удалось распознать речь.')
-        return result['text']
+        return result['text'].strip()
 
     async def speech(self,text):
         data=await self._request('POST','audio/speech',json={'model':self.settings.tts_model,'input':redact_text(text[:2000],model_secrets(self.settings)),'voice':self.settings.tts_voice,'response_format':'wav'},timeout=self.settings.audio_timeout,binary=True)

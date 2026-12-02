@@ -12,6 +12,11 @@ SCHEDULE = '🗓 Неделя'
 WEATHER = '🌤 Погода'
 REPORTS = '📊 Отчёты'
 HELP = '❔ Помощь'
+CHILDREN = '👥 Школьники'
+BOOKS = '📚 Учебники'
+REMINDERS = '⏰ Напоминания'
+SETTINGS = '⚙️ Настройки'
+BACK = '↩ Главное меню'
 REGISTER = 'Создать семью'
 HAVE_CODE = 'У меня есть код'
 
@@ -38,9 +43,10 @@ START_KEYBOARD = _keyboard((REGISTER, HAVE_CODE), placeholder='Выберите,
 
 
 def main_keyboard(role):
-    last_row = (REPORTS, HELP) if role == 'parent' else (HELP,)
-    return _keyboard(
-        (TODAY, TASKS), (SHOPPING, HOMEWORK), (SCHEDULE, WEATHER), last_row,
+    rows=[(TODAY,SCHEDULE),(TASKS,SHOPPING)]
+    rows.extend([(CHILDREN,REPORTS),(REMINDERS,BOOKS)] if role=='parent' else [(HOMEWORK,REMINDERS)])
+    rows.extend([(WEATHER,SETTINGS),(HELP,)])
+    return _keyboard(*rows,
         placeholder='Напишите сообщение или выберите раздел',
     )
 
@@ -61,10 +67,10 @@ HELP_SCREEN = Text(
     '\n\n', Bold('Семья и поручения'), '\n/register_parent — создать семью\n',
     '/join КОД КЛАСС — войти по приглашению\n/done ID — отметить выполнение',
     '\n\n', Bold('Родителю'), '\n/invite — пригласить школьника\n/invite_parent — пригласить родителя\n',
-    '/invites — активные приглашения · /revoke_invite ID — отозвать\n/children — список школьников\n/reports [ID школьника] [day|week|month|custom ДАТА ДАТА] — отчёты\n/confirm ID комментарий — подтвердить поручение\n/comment ID текст — отдельный комментарий\n',
-    '/approve ID или /reject ID — ответить на запрос по календарю\n\nУчебники (для всей семьи): PDF с подписью 6 | Математика (без личных данных)\n/books — список и статус · /book_delete ID — удаление.',
+    '/invites — активные приглашения · /revoke_invite ID — отозвать\n/children — список и выбор школьника\n/reports [ID школьника] [day|week|month|custom ДАТА ДАТА] — отчёты\n/confirm ID комментарий — подтвердить поручение\nДля возврата на доработку с причиной используйте кнопку в поручениях или уведомлении\n/comment ID текст — отдельный комментарий\n',
+    '/approvals — ожидающие согласования; /approve ID или /reject ID — ответить на запрос по календарю\n\nУчебники (для всей семьи): PDF с подписью 6 | Математика (без личных данных)\n/books — список и статус · /book_delete ID — удаление.',
     '\n\n', Bold('Незавершенные действия'), '\n/resume — продолжить · /pause — отложить\n/cancel — отменить · /new запрос — начать новый',
-    '\n\n', Bold('Настройки'), '\n/notifications — мои уведомления\n/retry_notification ID — повторить неудачную доставку\n/voice — озвучивание\n/forget — очистить контекст диалога\n/delete_account — удалить аккаунт\n/delete_family — удалить семью (последний родитель)',
+    '\n\n', Bold('Настройки'), '\n/notifications — мои уведомления\n/retry_notification ID — повторить неудачную доставку\n/settings — настройки · /voice — озвучивание\n/reminders — напоминания · /menu — главное меню\n/forget — очистить контекст диалога\n/delete_account — удалить аккаунт\n/delete_family — удалить семью (последний родитель)',
 )
 HOMEWORK_SCREEN = Text(
     Bold('📚 Помощь с уроками'), '\n\nНапиши тему, которую хочешь разобрать.',
@@ -135,7 +141,7 @@ def tasks_screen(tasks):
     blocks = [Text(Bold(TASKS))]
     for task in tasks:
         due = datetime.fromisoformat(task['due']).strftime('%d.%m в %H:%M')
-        blocks.append(Text(Bold(task['description'] or 'Поручение'), '\n', Italic(f"№{task['id']} · До {due}")))
+        blocks.append(Text(Bold(task['description'] or 'Поручение'), '\n', Italic(f"№{task['id']} · До {due} · {('На проверке' if task.get('status')=='done' else 'На доработке' if task.get('attempt') else 'В работе')}")))
     return blocks
 
 
@@ -165,7 +171,7 @@ def children_screen(children):
 
 def action_screen(result):
     labels = {
-        'done': '✅ Поручение выполнено', 'confirmed': '✅ Поручение подтверждено',
+        'active': 'Поручение возвращено на доработку', 'done': '✅ Поручение выполнено', 'confirmed': '✅ Поручение подтверждено',
         'approved': '✅ Запрос одобрен', 'rejected': 'Запрос отклонён',
         'commented': 'Комментарий сохранен, уведомление в очереди', 'expired': 'Срок согласования истёк', 'stale': 'Запрос устарел', 'pending': 'Ожидается согласование',
     }
@@ -181,7 +187,7 @@ def reports_screen(report):
         blocks.append(Text('Пока нет поручений.'))
     for task in report['tasks']:
         day = date.fromisoformat(task['day']).strftime('%d.%m.%Y')
-        status = TASK_STATUSES.get(task['status'], task['status'])
+        status = 'На доработке' if task['status']=='active' and task.get('attempt') else TASK_STATUSES.get(task['status'], task['status'])
         blocks.append(Text(Bold(task['description'] or 'Поручение'), '\n', Italic(f"№{task['id']} · {day} · {status}"),
                            '\nВыполнено: '+task['completed_at'] if task.get('completed_at') else '',
                            '\nПодтверждено: '+task['confirmed_at'] if task.get('confirmed_at') else '',

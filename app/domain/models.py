@@ -19,6 +19,7 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(10))
     name: Mapped[str] = mapped_column(String(80))
     grade: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    selected_child: Mapped[str | None] = mapped_column(String(32), nullable=True)
     voice_reply: Mapped[bool] = mapped_column(Boolean, default=False)
 class ParentChildLink(Base):
     __tablename__ = 'parent_child_links'
@@ -67,6 +68,7 @@ class TaskOccurrence(Base):
     day: Mapped[date] = mapped_column(Date)
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(20), default='active')
+    attempt: Mapped[int] = mapped_column(Integer, default=0, server_default=text('0'))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     comment: Mapped[str | None] = mapped_column(Text, nullable=True)

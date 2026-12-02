@@ -75,6 +75,12 @@ async def valid_notification(s,n):
         task=await s.get(Task,first.task_id,with_for_update=True,populate_existing=True) if first else None
         o=await s.get(TaskOccurrence,int(parts[1]),with_for_update=True,populate_existing=True) if task else None
         return bool(o and task.active and task.child_id==n.recipient_id and o.status=='active' and o.due_at>now()),None
+    if kind=='done':
+        first=await s.get(TaskOccurrence,int(parts[1]))
+        task=await s.get(Task,first.task_id,with_for_update=True,populate_existing=True) if first else None
+        o=await s.get(TaskOccurrence,int(parts[1]),with_for_update=True,populate_existing=True) if task else None
+        attempt=int(parts[3]) if len(parts)==4 else 0
+        return bool(o and o.status in ('done','confirmed') and o.attempt==attempt),None
     if kind=='rule':
         rule=await s.get(ReminderRule,int(parts[1]),with_for_update=True,populate_existing=True)
         if not rule or not rule.active or rule.user_id!=n.recipient_id or rule.version!=(int(parts[3]) if len(parts)==4 else 1): return False,None
@@ -132,6 +138,10 @@ async def tick(sessions,bot,recovery_days=14,max_attempts=5):
                 if n.dedupe_key and n.dedupe_key.startswith('event-change:'):
                     from app.bot.keyboards import approval_keyboard
                     await bot.send_message(n.recipient_id,n.text[:3900],reply_markup=approval_keyboard(int(n.dedupe_key.split(':')[1])))
+                elif n.dedupe_key and n.dedupe_key.startswith('done:'):
+                    from app.bot.keyboards import task_review_keyboard
+                    parts=n.dedupe_key.split(':')
+                    await bot.send_message(n.recipient_id,n.text[:3900],reply_markup=task_review_keyboard(int(parts[1]),int(parts[3]) if len(parts)==4 else 0))
                 else:
                     await bot.send_message(n.recipient_id,n.text[:3900])
             except Exception as exc:
