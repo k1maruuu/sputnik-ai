@@ -1,7 +1,9 @@
 import asyncio, io, math
 from pypdf import PdfReader
 from sqlalchemy import text
-from app.domain.services import DomainError
+from app.domain.services import DomainError, require
+from app.domain.models import User, Family
+from app.security import redact_text, model_secrets
 
 def chunks_from_pdf(data):
     reader=PdfReader(io.BytesIO(data)); result=[]
@@ -22,16 +24,23 @@ def vector_literal(v):
 class Rag:
     def __init__(self,llm): self.llm=llm
     async def ingest(self,s,user,title,data):
-        if user.role!='parent': raise DomainError('Учебники загружает родитель.')
+        actor=await s.get(User,user.id)
+        require(actor and actor.role=='parent' and actor.family_id==user.family_id,'Учебники загружает родитель.')
         if len(data)>self.llm.settings.max_pdf_bytes: raise DomainError('PDF слишком большой.')
-        chunks=await asyncio.to_thread(chunks_from_pdf,data)
+        chunks=await asyncio.wait_for(asyncio.to_thread(chunks_from_pdf,data),30)
+        secrets=model_secrets(self.llm.settings)
+        chunks=[(n,redact_text(content,secrets)) for n,content in chunks]
+        title=redact_text(title,secrets)
         for i in range(0,len(chunks),16):
             batch=chunks[i:i+16]; vectors=await self.llm.embed([x[1] for x in batch]);
             if len(vectors)!=len(batch): raise DomainError('Не все эмбеддинги получены.')
             for (page,content),v in zip(batch,vectors):
-                await s.execute(text('INSERT INTO document_chunks(family_id,title,page,content,model,embedding) VALUES (:family,:title,:page,:content,:model,CAST(:v AS vector))'),dict(family=user.family_id,title=title[:200],page=page,content=content,model=self.llm.settings.embedding_model,v=vector_literal(v)))
+                await s.execute(text('INSERT INTO document_chunks(family_id,uploader_id,title,page,content,model,embedding) VALUES (:family,:uploader,:title,:page,:content,:model,CAST(:v AS vector))'),dict(family=actor.family_id,uploader=actor.id,title=title[:200],page=page,content=content,model=self.llm.settings.embedding_model,v=vector_literal(v)))
         return len(chunks)
-    async def retrieve(self,s,family_id,query):
+    async def retrieve(self,s,user,query):
+        actor=await s.get(User,user.id)
+        require(actor and actor.role=='child' and actor.family_id==user.family_id)
+        family_id=actor.family_id
         model=self.llm.settings.embedding_model
         exists=await s.scalar(text('SELECT 1 FROM document_chunks WHERE family_id=:family AND model=:model LIMIT 1'),{'family':family_id,'model':model})
         if not exists: return []

@@ -1,9 +1,10 @@
 from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from app.agent.schemas import Day, Clock, Timestamp, Weekdays
-from typing import Literal
+from typing import Literal, Annotated
 from app.domain.services import DomainError
 from app.integrations.weather import weather
+from app.integrations.diary import DisabledDiaryProvider, MockDiaryProvider
 
 @dataclass
 class Tool:
@@ -58,23 +59,30 @@ TOOLS={x.name:x for x in [
  tool('get_reports','family','Отчеты по связанному ребенку','reports',P,child_id=CHILD),
  tool('explain_homework_topic','tutor','Объяснить тему, сразу создать 2–5 контрольных вопросов','lesson',C,topic=S,subject=(str,Field('',max_length=100)),count=(int,Field(3,strict=True,ge=2,le=5))),
  tool('get_pending_questions','tutor','Получить последнюю незавершенную учебную сессию','pending',C),
- tool('evaluate_control_answers','tutor','Проверить ответы по session_id. Передай фактические ответы ученика; все вопросы должны быть отвечены.','evaluate',C,session_id=ID,answers=(list[str],Field(min_length=2,max_length=5))),
+ tool('evaluate_control_answers','tutor','Проверить ответы по session_id. Передай фактические ответы ученика; все вопросы должны быть отвечены.','evaluate',C,session_id=ID,answers=(list[Annotated[str,Field(min_length=1,max_length=2000)]],Field(min_length=2,max_length=5))),
 ]}
+
+# Calendar approvals must come from a Telegram command/button, never an LLM.
+HUMAN_ONLY = frozenset({'approve_calendar_change'})
 
 class Registry:
     def __init__(self,diary,tutor,settings=None): self.diary=diary; self.tutor=tutor; self.settings=settings
-    def definitions(self,role): return [t.definition() for t in TOOLS.values() if role in t.roles and t.group!='control']
+    def definitions(self,role): return [t.definition() for t in TOOLS.values() if role in t.roles and t.group!='control' and t.name not in HUMAN_ONLY]
+    def diary_for(self,svc):
+        if isinstance(self.diary,MockDiaryProvider) and self.settings is not None and not svc.f.is_demo:
+            return DisabledDiaryProvider()
+        return self.diary
     async def execute(self,svc,name,args):
         t=TOOLS.get(name)
-        if not t or t.group=='control' or svc.u.role not in t.roles: raise DomainError('Инструмент недоступен для вашей роли.')
+        if not t or name in HUMAN_ONLY or t.group=='control' or svc.u.role not in t.roles: raise DomainError('Инструмент недоступен для вашей роли.')
         parsed=t.schema.model_validate(args).model_dump()
         if t.method in ('events','diary_schedule','diary','weather') and parsed.get('day') is None: parsed['day']=svc.today.isoformat()
         if t.method=='diary_schedule':
             from datetime import date
-            return await self.diary.schedule(date.fromisoformat(parsed['day']))
+            return await self.diary_for(svc).schedule(date.fromisoformat(parsed['day']))
         if t.method=='diary':
             from datetime import date
-            return await self.diary.homework(date.fromisoformat(parsed['day']),parsed['subject'])
+            return await self.diary_for(svc).homework(date.fromisoformat(parsed['day']),parsed['subject'])
         if t.method=='weather':
             from datetime import date,timedelta
             day=date.fromisoformat(parsed['day'])

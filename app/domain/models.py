@@ -8,6 +8,7 @@ class Base(DeclarativeBase): pass
 class Family(Base):
     __tablename__ = 'families'
     id: Mapped[int] = mapped_column(primary_key=True)
+    is_demo: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     city: Mapped[str] = mapped_column(String(100))
     timezone: Mapped[str] = mapped_column(String(64))
 class User(Base):
@@ -28,8 +29,11 @@ class Invite(Base):
     digest: Mapped[str] = mapped_column(String(64), primary_key=True)
     family_id: Mapped[int] = mapped_column(ForeignKey('families.id'))
     role: Mapped[str] = mapped_column(String(10))
+    creator_id: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     used: Mapped[bool] = mapped_column(Boolean, default=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, server_default=text("CURRENT_TIMESTAMP"))
 class Event(Base):
     __tablename__ = 'events'
     id: Mapped[int] = mapped_column(primary_key=True)

@@ -9,6 +9,7 @@ import httpx
 from pydantic import BaseModel, ValidationError, Field
 from app.domain.services import DomainError
 from app.agent.budget import quota_mode
+from app.security import redact_data, redact_text, model_secrets
 
 log = logging.getLogger(__name__)
 
@@ -164,7 +165,17 @@ class LLM:
         # Preserve full tool results; stop rather than silently dropping facts or IDs.
         if len(json.dumps([messages, tools], ensure_ascii=False)) > self.settings.agent_max_context_chars:
             raise LLMError('Контекст запроса слишком большой. Разделите его на несколько действий.')
-        kwargs = {'model':model, 'messages':messages, 'max_tokens':max_tokens}
+        # Do not alter the developer-supplied system policy or tool protocol IDs.
+        secrets=model_secrets(self.settings)
+        sanitized=[]
+        for message in messages:
+            item=dict(message)
+            if item.get('role')!='system' and item.get('content') is not None:
+                item['content']=redact_data(item['content'],secrets)
+            if item.get('tool_calls'):
+                item['tool_calls']=[{**c,'function':{**c['function'],'arguments':redact_data(c['function']['arguments'],secrets)}} for c in item['tool_calls']]
+            sanitized.append(item)
+        kwargs = {'model':model, 'messages':sanitized, 'max_tokens':max_tokens}
         if tools: kwargs.update(tools=tools, tool_choice='auto')
         data = await self._request('POST','chat/completions',json=kwargs,
             timeout=timeout or (self.settings.tutor_timeout if model == self.settings.tutor_model else self.settings.llm_timeout))
@@ -187,7 +198,7 @@ class LLM:
         except (ValueError,TypeError): raise LLMError('Модель вернула некорректный JSON.', fallback=True)
 
     async def embed(self,texts):
-        data=await self._request('POST','embeddings',json={'model':self.settings.embedding_model,'input':texts},timeout=self.settings.llm_timeout)
+        data=await self._request('POST','embeddings',json={'model':self.settings.embedding_model,'input':[redact_text(t,model_secrets(self.settings)) for t in texts]},timeout=self.settings.llm_timeout)
         try:
             rows=sorted(data['data'],key=lambda x:x['index'])
             if [x['index'] for x in rows]!=list(range(len(texts))): raise ValueError()
@@ -210,6 +221,6 @@ class LLM:
         return result['text']
 
     async def speech(self,text):
-        data=await self._request('POST','audio/speech',json={'model':self.settings.tts_model,'input':text[:2000],'voice':self.settings.tts_voice,'response_format':'wav'},timeout=self.settings.audio_timeout,binary=True)
+        data=await self._request('POST','audio/speech',json={'model':self.settings.tts_model,'input':redact_text(text[:2000],model_secrets(self.settings)),'voice':self.settings.tts_voice,'response_format':'wav'},timeout=self.settings.audio_timeout,binary=True)
         if not data.startswith(b'RIFF') or data[8:12]!=b'WAVE': raise DomainError('Некорректный ответ синтеза речи.')
         return data

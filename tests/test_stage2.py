@@ -180,14 +180,14 @@ async def test_calendar_approval_checks_state_and_actor(monkeypatch,case,expecte
     from app.domain import services
     from app.domain.models import Event,EventChange,User
     c=SimpleNamespace(id=1,event_id=2,requester_id=3,action='move',new_time=now()+timedelta(days=2),status='pending',expected_version=1,expires_at=now()+timedelta(hours=1))
-    e=SimpleNamespace(id=2,family_id=10,creator_id=4,child_id=None,version=1,cancelled=False,starts_at=now()+timedelta(days=1))
+    e=SimpleNamespace(id=2,family_id=10,creator_id=4,child_id=None,calendar='family',version=1,cancelled=False,starts_at=now()+timedelta(days=1))
     requester=SimpleNamespace(id=3,family_id=10,role='child')
     if case=='expired': c.expires_at=now()-timedelta(seconds=1)
     if case=='version': e.version=2
     if case=='past': e.starts_at=now()-timedelta(seconds=1)
     if case=='foreign': requester.family_id=11
     db=AsyncMock(); db.get.side_effect=lambda model,*a,**k: {Event:e,EventChange:c,User:requester}[model]
-    svc=Services(db,SimpleNamespace(id=4,role='parent'),SimpleNamespace(id=10,timezone='UTC'))
+    svc=Services(db,SimpleNamespace(id=4,role='parent',family_id=10),SimpleNamespace(id=10,timezone='UTC'))
     async def finish(s,row,status): row.status=status
     finished=AsyncMock(side_effect=finish); monkeypatch.setattr(services,'finish_event_change',finished)
     before=e.starts_at
@@ -206,7 +206,7 @@ async def test_calendar_approval_rejects_another_parent(monkeypatch):
     c=SimpleNamespace(id=1,event_id=2,status='pending')
     e=SimpleNamespace(family_id=10,creator_id=4)
     db=AsyncMock(); db.get.side_effect=lambda model,*a,**k: {Event:e,EventChange:c}[model]
-    svc=Services(db,SimpleNamespace(id=5,role='parent'),SimpleNamespace(id=10,timezone='UTC'))
+    svc=Services(db,SimpleNamespace(id=5,role='parent',family_id=10),SimpleNamespace(id=10,timezone='UTC'))
     finished=AsyncMock(); monkeypatch.setattr(services,'finish_event_change',finished)
     with pytest.raises(DomainError): await svc.approve(1,True)
     finished.assert_not_awaited()

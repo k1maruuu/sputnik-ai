@@ -9,7 +9,8 @@ from pydantic import ValidationError
 from app.domain.models import (DialogFlow, EventChange, Event, User, Task, TaskOccurrence,
     ShoppingItem, ReminderRule, HomeworkSession, now)
 from app.domain.services import DomainError, require, local_dt, finish_event_change
-from app.agent.tools import TOOLS
+from app.agent.tools import TOOLS,HUMAN_ONLY
+from app.security import valid_city
 from app.agent.clarification import PROMPTS, OBJECT_FIELDS, missing_slot, parse_slot, new_topic
 from app.agent.operations import stable_id
 from app.agent.budget import simple_tutor_context
@@ -22,7 +23,7 @@ TERMINAL=(COMPLETED,FAILED,CANCELLED,EXPIRED)
 
 
 def destructive(name,args):
-    return (name in ('cancel_task_series','cancel_recurring_reminder') or
+    return (name in ('cancel_task_series','cancel_recurring_reminder','confirm_task','skip_occurrence','change_recurrence','set_city') or
             name=='change_calendar_event' and args.get('action')=='cancel' or
             name=='change_shopping_item' and args.get('action')=='delete')
 
@@ -110,7 +111,7 @@ class Flows:
             ids=await self.child_ids(svc)
             from sqlalchemy import or_
             data=(await svc.s.scalars(select(Event).where(Event.family_id==svc.f.id,Event.cancelled.is_(False),
-                Event.starts_at>now(),or_(Event.calendar=='family',Event.child_id.in_(ids))).order_by(Event.starts_at,Event.id).limit(101))).all()
+                Event.starts_at>now(),or_(and_(Event.calendar=='family',Event.child_id.is_(None)),and_(Event.calendar=='school',Event.child_id.in_(ids)))).order_by(Event.starts_at,Event.id).limit(101))).all()
             from zoneinfo import ZoneInfo
             rows=[{'value':e.id,'label':f'{e.title} · {e.starts_at.astimezone(ZoneInfo(svc.f.timezone)):%d.%m %H:%M} · #{e.id}'} for e in data]
         elif field=='item_id':
@@ -134,10 +135,20 @@ class Flows:
         if name=='change_calendar_event':
             e=await svc.calendar_target(args['event_id']); require(e.starts_at>now(),'Время события прошло.','conflict')
             return stable_id(e.id,e.version,e.starts_at.isoformat(),e.cancelled),f'Отменить событие «{e.title}»?'
-        if name=='cancel_task_series':
+        if name in ('confirm_task','skip_occurrence'):
+            svc.parent(); o,t=await svc.occurrence(args['oid'])
+            require(o.status in ('done','confirmed') if name=='confirm_task' else o.status=='active','Статус поручения изменился.','conflict')
+            label='Подтвердить выполнение' if name=='confirm_task' else 'Пропустить экземпляр'
+            if name=='confirm_task' and args.get('comment'): label+=f' с комментарием «{args["comment"]}»'
+            return stable_id(o.id,o.status,t.id,t.description,t.active),f'{label}: «{t.description}» ({o.day})?'
+        if name=='set_city':
+            svc.parent(); require(valid_city(args['city']),'Укажите только название города.')
+            return stable_id(svc.f.id,svc.f.city),f'Изменить город семьи с «{svc.f.city}» на «{args["city"]}»?'
+        if name in ('cancel_task_series','change_recurrence'):
             svc.parent(); t=await svc.s.get(Task,args['task_id'],with_for_update=True); require(t and t.family_id==svc.f.id and t.active,'Серия не найдена.','not_found')
-            await svc.target((await svc.s.get(User,t.child_id)).public_id)
-            return stable_id(t.id,t.description,t.recurrence,t.weekdays,t.start_date.isoformat(),t.local_time,t.active),f'Отменить всю серию «{t.description}»?'
+            await svc.linked_child(t.child_id)
+            message=f'Отменить всю серию «{t.description}»?' if name=='cancel_task_series' else f'Изменить повторение «{t.description}» на {args["recurrence"]}, дни {args.get("weekdays") or []} (0=понедельник)?'
+            return stable_id(t.id,t.description,t.recurrence,t.weekdays,t.start_date.isoformat(),t.local_time,t.active),message
         if name=='change_shopping_item':
             x=await svc.s.get(ShoppingItem,args['item_id'],with_for_update=True); require(x and x.family_id==svc.f.id,'Покупка не найдена.','not_found')
             return stable_id(x.id,x.title,x.purchased),f'Удалить «{x.title}» из покупок?'
@@ -146,7 +157,7 @@ class Flows:
 
     async def prepare(self,svc,name,args,forced=None,query='',row=None,confirmed=False,small_tutor=False):
         """Return pending state or validated arguments. Existing state is updated in place."""
-        t=TOOLS.get(name); require(t and t.group!='control' and svc.u.role in t.roles,'Инструмент недоступен.','forbidden')
+        t=TOOLS.get(name); require(t and name not in HUMAN_ONLY and t.group!='control' and svc.u.role in t.roles,'Инструмент недоступен.','forbidden')
         require(isinstance(args,dict) and set(args)<=set(t.schema.model_fields),'Некорректные параметры.','validation_error')
         field=forced or missing_slot(name,args)
         if forced:

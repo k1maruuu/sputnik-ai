@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     demo_mode: bool = False
     demo_access_code: SecretStr = SecretStr('')
     max_tool_rounds: int = Field(5, ge=1, le=20)
-    max_pdf_bytes: int = 8 * 1024 * 1024
+    max_pdf_bytes: int = Field(8 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024)
     # Enable small-model tool execution only after scripts.check_api passes.
     router_tools_verified: bool = False
     llm_connect_timeout: int = Field(10, ge=1, le=60)
@@ -51,3 +51,13 @@ class Settings(BaseSettings):
     max_suspended_flows: int = Field(3, ge=0, le=10)
     flow_retention_days: int = Field(7, ge=1, le=90)
     flow_choices_limit: int = Field(5, ge=1, le=5)
+
+    user_requests_per_minute: int = Field(30, ge=1, le=300)
+    join_attempts_per_window: int = Field(5, ge=1, le=50)
+    join_window_seconds: int = Field(600, ge=60, le=3600)
+    demo_attempts_per_window: int = Field(5, ge=1, le=50)
+    max_active_invites: int = Field(10, ge=1, le=100)
+    demo_max_members: int = Field(2, ge=2, le=10)
+    max_input_chars: int = Field(4000, ge=500, le=8000)
+    max_voice_bytes: int = Field(5 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024)
+    deletion_confirmation_seconds: int = Field(300, ge=60, le=900)

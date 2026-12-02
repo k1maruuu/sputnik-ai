@@ -1,6 +1,8 @@
 import httpx
 from app.domain.services import DomainError
+from app.security import valid_city
 async def weather(city,day):
+    if not valid_city(city): raise DomainError("Укажите название города без адреса.")
     async with httpx.AsyncClient(timeout=10) as c:
         r=await c.get('https://geocoding-api.open-meteo.com/v1/search',params={'name':city,'count':1,'language':'ru'}); r.raise_for_status(); locations=r.json().get('results',[])
         if not locations: raise DomainError('Город не найден.')

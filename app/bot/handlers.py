@@ -1,4 +1,4 @@
-import asyncio, io, json, secrets
+import asyncio, io, json, secrets, hashlib
 from datetime import datetime,timedelta
 from zoneinfo import ZoneInfo
 from aiogram import Router, F
@@ -13,6 +13,9 @@ from app.agent.state import prompt as flow_prompt
 from app.domain.models import User,Family,Task
 from app.domain.services import Accounts,Services,DomainError,require
 from app.integrations.weather import weather
+from app.domain.privacy import deletion_scope, erase
+from app.bot.security import SecurityMiddleware
+from app.security import redact_text, model_secrets
 
 MESSAGE_LIMIT = 3800
 
@@ -47,6 +50,9 @@ async def send_screen(m, blocks):
 
 def build_router(settings,sessions,agent,llm,rag,redis):
     r=Router(); r.message.filter(F.chat.type==ChatType.PRIVATE)
+    if redis is not None:
+        middleware=SecurityMiddleware(settings,sessions,redis)
+        r.message.outer_middleware(middleware); r.callback_query.outer_middleware(middleware)
     async def account(m,s):
         u=await s.get(User,m.from_user.id); require(u,'Сначала /start или /join КОД КЛАСС.'); f=await s.get(Family,u.family_id); return u,f
     async def execute(m, fn, screen=None, clarify=None):
@@ -79,7 +85,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     @r.message(F.text == views.REGISTER)
     async def register(m:Message):
         try:
-            async with sessions.begin() as s: await Accounts(s).register_parent(m.from_user.id,m.from_user.first_name,settings.default_city,settings.timezone)
+            async with sessions.begin() as s: await Accounts(s,settings).register_parent(m.from_user.id,m.from_user.first_name,settings.default_city,settings.timezone)
             screen = Text(Bold('🐰 Семья создана'), '\n\nПригласите школьника командой /invite.')
             await m.answer(**screen.as_kwargs(), reply_markup=views.main_keyboard('parent'))
         except DomainError as e: await m.answer(str(e))
@@ -87,7 +93,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     async def invite(m:Message):
         try:
             role='parent' if (m.text or '').split()[0].split('@')[0]=='/invite_parent' else 'child'
-            async with sessions.begin() as s: token=await Accounts(s).invite(m.from_user.id,role)
+            async with sessions.begin() as s: token=await Accounts(s,settings).invite(m.from_user.id,role)
             command = f'/join {token} 6' if role == 'child' else f'/join {token}'
             screen = Text(Bold('🔑 Приглашение в семью'), '\nДействует 30 минут. Передайте только члену семьи.',
                           '\n\n', Code(command), '\nУкажите класс школьника вместо 6.' if role == 'child' else '')
@@ -97,10 +103,48 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     async def join(m:Message):
         try:
             parts=args(m).split(); require(1<=len(parts)<=2,'Используйте /join КОД КЛАСС.'); grade=int(parts[1]) if len(parts)==2 else None; require(grade is None or 1<=grade<=11,'Класс от 1 до 11.')
-            async with sessions.begin() as s: role=await Accounts(s).join(m.from_user.id,m.from_user.first_name,parts[0],grade)
+            async with sessions.begin() as s: role=await Accounts(s,settings).join(m.from_user.id,m.from_user.first_name,parts[0],grade)
             screen = Text(Bold('🐰 Вы в семье'), '\nРоль — ', views.ROLE_NAMES[role], '.')
             await m.answer(**screen.as_kwargs(), reply_markup=views.main_keyboard(role))
         except (ValueError,DomainError) as e: await m.answer(str(e))
+    @r.message(Command('invites'))
+    async def invitations(m:Message):
+        try:
+            async with sessions.begin() as s: rows=await Accounts(s,settings).invitations(m.from_user.id)
+            await answer(m,'Активные приглашения:\n'+'\n'.join(f'{x["id"]} · {views.ROLE_NAMES[x["role"]]} · до {x["expires_at"]}' for x in rows)+'\n/revoke_invite ID' if rows else 'Активных приглашений нет.')
+        except DomainError as e: await m.answer(str(e))
+    @r.message(Command('revoke_invite'))
+    async def revoke_invite(m:Message):
+        try:
+            async with sessions.begin() as s: await Accounts(s,settings).revoke(m.from_user.id,args(m))
+            await m.answer('Приглашение отозвано.')
+        except DomainError as e: await m.answer(str(e))
+
+    @r.message(Command('delete_account','delete_family'))
+    async def delete_request(m:Message):
+        mode='family' if (m.text or '').split()[0].split('@')[0]=='/delete_family' else 'account'
+        try:
+            async with sessions.begin() as s: fid,members,ids,whole=await deletion_scope(s,m.from_user.id,mode)
+            token=secrets.token_urlsafe(12); key=f'security:delete:{m.from_user.id}'
+            await redis.set(key,json.dumps({'digest':hashlib.sha256(token.encode()).hexdigest(),'family':fid,'members':members,'mode':mode}),ex=settings.deletion_confirmation_seconds)
+            scope='всю семью и данные всех ее участников' if whole else 'ваш аккаунт, созданные вами и назначенные вам поручения/события, ваши учебные данные и документы'
+            await m.answer(f'Необратимое действие: удалить {scope}. Удаляются связанные записи и временный контекст семьи. Общие покупки и старые учебники без автора сохраняются при удалении только аккаунта. Копии в чужих сообщениях, Telegram и резервных копиях не удаляются.\nПодтвердите: /delete_confirm {token}\nОтмена: /delete_cancel')
+        except DomainError as e: await m.answer(str(e))
+    @r.message(Command('delete_cancel'))
+    async def delete_cancel(m:Message):
+        await redis.delete(f'security:delete:{m.from_user.id}'); await m.answer('Удаление отменено.')
+    @r.message(Command('delete_confirm'))
+    async def delete_confirm(m:Message):
+        key=f'security:delete:{m.from_user.id}'
+        try:
+            raw=await redis.get(key); require(raw,'Подтверждение отсутствует или истекло.')
+            p=json.loads(raw); require(secrets.compare_digest(p['digest'],hashlib.sha256(args(m).encode()).hexdigest()),'Неверный код подтверждения.')
+            async with sessions.begin() as s:
+                members=await erase(s,m.from_user.id,p['mode'],p['family'],p['members'])
+                keys=[k for uid in members for k in (f'chat:{uid}',f'security:delete:{uid}')]
+                await redis.delete(*keys)  # fail closed before committing DB erasure
+            await m.answer('Данные удалены из приложения. /start')
+        except DomainError as e: await m.answer(str(e))
     @r.message(Command('help'))
     @r.message(F.text == views.HELP)
     async def help_cmd(m: Message):
@@ -141,7 +185,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     async def schedule(m:Message):
         async def get(svc):
             events=await svc.events(svc.today.isoformat(),7)
-            for i in range(7): events.extend(await agent.registry.diary.schedule(svc.today+timedelta(days=i)))
+            for i in range(7): events.extend(await (agent.registry.diary_for(svc) if hasattr(agent.registry,'diary_for') else agent.registry.diary).schedule(svc.today+timedelta(days=i)))
             return sorted(events,key=lambda e:e['time'][:16])
         await execute(m,get, views.schedule_screen)
     @r.message(Command('weather'))
@@ -155,7 +199,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         async def get(svc):
             day = svc.today
             events = await svc.events(day.isoformat())
-            events.extend(await agent.registry.diary.schedule(day))
+            events.extend(await (agent.registry.diary_for(svc) if hasattr(agent.registry,'diary_for') else agent.registry.diary).schedule(day))
             events.sort(key=lambda event: event['time'][:16])
             try:
                 forecast = await weather(svc.f.city, day.isoformat())
@@ -172,16 +216,32 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         await talk(m,'/forget'); await redis.delete(f'chat:{m.from_user.id}')
     @r.message(Command('demo'))
     async def demo(m:Message):
-        async def seed(svc):
-            svc.parent(); code=settings.demo_access_code.get_secret_value(); require(settings.demo_mode and code and code!='change-this-demo-code' and secrets.compare_digest(args(m),code),'Демо отключено или неверный код.')
-            cid=(await svc.s.get(User,await svc.target())).public_id; existing=await svc.s.scalar(select(Task.id).where(Task.family_id==svc.f.id,Task.description=='Демо: помыть посуду'))
-            if existing: return 'Демо уже заполнено.'
-            await svc.create_task('Демо: помыть посуду',svc.today.isoformat(),'19:00',str(cid),'daily',reminder=30)
-            await svc.add_item('Молоко'); await svc.add_item('Хлеб')
-            dt=datetime.now(ZoneInfo(svc.f.timezone))+timedelta(hours=1)
-            await svc.create_event('Демо: математика',dt.isoformat(),'school',str(cid)); await svc.create_event('Демо: семейная прогулка',(dt+timedelta(hours=2)).isoformat())
-            return 'Демо заполнено. /today, /tasks, /shopping.'
-        await execute(m,seed)
+        try:
+            code=settings.demo_access_code.get_secret_value()
+            require(settings.demo_mode and len(code)>=12 and code!='change-this-demo-code' and secrets.compare_digest(args(m),code),'Демо отключено или неверный код.')
+            async with sessions.begin() as s:
+                u=await s.get(User,m.from_user.id)
+                if not u:
+                    fid=await Accounts(s,settings).register_parent(m.from_user.id,'Родитель',settings.default_city,settings.timezone,demo=True)
+                    u=await s.get(User,m.from_user.id); f=await s.get(Family,fid)
+                    token=await Accounts(s,settings).invite(u.id,'child')
+                    result=f'Демосемья создана. Подключите отдельный аккаунт школьника: /join {token} 6. Затем повторите /demo с кодом для заполнения данных.'
+                else:
+                    f=await s.get(Family,u.family_id); require(f and f.is_demo and u.role=='parent','Демо доступно только отдельной демосемье. Не смешивайте реальные и демонстрационные данные.')
+                    svc=Services(s,u,f); children=await svc.children()
+                    if not children:
+                        result='Сначала подключите демо-школьника через /invite и /join.'
+                    else:
+                        cid=children[0]['id']; existing=await s.scalar(select(Task.id).where(Task.family_id==f.id,Task.description=='Демо: помыть посуду'))
+                        if existing: result='Демо уже заполнено.'
+                        else:
+                            await svc.create_task('Демо: помыть посуду',svc.today.isoformat(),'19:00',cid,'daily',reminder=30)
+                            await svc.add_item('Молоко'); await svc.add_item('Хлеб')
+                            dt=datetime.now(ZoneInfo(f.timezone))+timedelta(hours=1)
+                            await svc.create_event('Демо: математика',dt.isoformat(),'school',cid); await svc.create_event('Демо: семейная прогулка',(dt+timedelta(hours=2)).isoformat())
+                            result='Демо заполнено. /today, /tasks, /shopping.'
+            await answer(m,result)
+        except DomainError as e: await m.answer(str(e))
     async def send_agent_result(m,u,result,show_suspended=False):
         row=await agent.flows.active(u)
         await answer(m,result,flow_keyboard(row) if row and flow_prompt(row) in result else None)
@@ -191,7 +251,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
 
     async def talk(m,text,*,direct_tool=None):
         if not text.strip(): await m.answer('Не удалось распознать запрос.'); return
-        if len(text)>4000: await m.answer('Запрос слишком длинный (максимум 4000 символов).'); return
+        if len(text)>settings.max_input_chars: await m.answer('Запрос слишком длинный.'); return
         key=f'chat:{m.from_user.id}'
         try:
             async with sessions() as s: u,f=await account(m,s)
@@ -204,7 +264,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                     # Incomplete intent lives in PostgreSQL, never resurrect it from Redis history.
                     await redis.delete(key)
                 elif not text.startswith('/'):
-                    history=(history+[{'role':'user','content':text},{'role':'assistant','content':result}])[-8:]
+                    history=(history+[{'role':'user','content':redact_text(text,model_secrets(settings))},{'role':'assistant','content':redact_text(result,model_secrets(settings))}])[-8:]
                     await redis.set(key,json.dumps(history,ensure_ascii=False),ex=86400)
                 await send_agent_result(m,u,result,show_suspended=text=='/resume')
             if u.voice_reply and not text.startswith('/') and direct_tool is None:
@@ -262,8 +322,8 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     async def voice(m:Message):
         try:
             async with sessions() as s: await account(m,s)
-            require(m.voice.duration<=120 and (m.voice.file_size or 0)<=5*1024*1024,'Голосовое сообщение до 2 минут и 5 МБ.')
-            data=io.BytesIO(); await m.bot.download(m.voice,destination=data); text=await llm.transcribe(data.getvalue())
+            require(m.voice.duration<=120 and m.voice.file_size is not None and m.voice.file_size<=settings.max_voice_bytes,'Голосовое сообщение слишком большое.')
+            data=io.BytesIO(); await m.bot.download(m.voice,destination=data); require(len(data.getvalue())<=settings.max_voice_bytes); text=await llm.transcribe(data.getvalue())
             await talk(m,text)
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось распознать голосовое сообщение.')
@@ -271,10 +331,10 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     async def document(m:Message):
         try:
             async with sessions() as s: u,_=await account(m,s); require(u.role=='parent','Учебник загружает родитель.')
-            doc=m.document; require((doc.file_name or '').lower().endswith('.pdf') and (doc.file_size or 0)<=settings.max_pdf_bytes,'Загрузите PDF до 8 МБ.')
+            doc=m.document; require((doc.file_name or '').lower().endswith('.pdf') and doc.file_size is not None and doc.file_size<=settings.max_pdf_bytes,'Загрузите PDF до 8 МБ.')
             data=io.BytesIO(); await m.bot.download(doc,destination=data)
-            require(data.getvalue().startswith(b'%PDF-'),'Файл не является PDF.')
-            await m.answer('Индексирую учебник. Не загружайте личные документы.')
+            require(len(data.getvalue())<=settings.max_pdf_bytes and data.getvalue().startswith(b'%PDF-'),'Файл не является PDF.')
+            await m.answer('Индексирую учебник. Не загружайте личные документы: текст учебника обрабатывается внешней моделью.')
             async with sessions.begin() as s: u,_=await account(m,s); count=await rag.ingest(s,u,doc.file_name,data.getvalue())
             await m.answer(f'Учебник добавлен. Фрагментов: {count}.')
         except DomainError as e: await m.answer(str(e))

@@ -11,6 +11,7 @@ def create_api(sessions,redis):
             async with sessions() as s:
                 await s.execute(text('SELECT 1 FROM agent_requests LIMIT 1'))
                 await s.execute(text('SELECT 1 FROM dialog_flows LIMIT 1'))
+                await s.execute(text('SELECT revoked FROM invites LIMIT 1'))
             await redis.ping()
         except Exception: raise HTTPException(503,'not ready')
         return {'status':'ready'}

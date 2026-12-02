@@ -16,10 +16,14 @@ from app.agent.state import purge_flows
 from app.bot.handlers import build_router
 from app.scheduler import tick
 from app.api import create_api
+from app.security import SafeLogFilter
 
 async def main():
     settings=Settings()
+    for handler in logging.getLogger().handlers: handler.addFilter(SafeLogFilter(settings))
     if not settings.bot_token.get_secret_value() or not settings.team_key.get_secret_value(): raise SystemExit('Set BOT_TOKEN and TEAM_KEY in .env')
+    if settings.demo_mode and (len(settings.demo_access_code.get_secret_value())<12 or settings.demo_access_code.get_secret_value()=='change-this-demo-code'):
+        raise SystemExit('Set a unique DEMO_ACCESS_CODE of at least 12 characters or disable DEMO_MODE')
     engine,sessions=create_db(settings); redis=Redis.from_url(settings.redis_url,decode_responses=True)
     llm=LLM(settings); rag=Rag(llm); registry=Registry(MockDiaryProvider() if settings.demo_mode else DisabledDiaryProvider(),Tutor(llm,rag),settings); agent=Agent(llm,registry,sessions)
     bot=Bot(settings.bot_token.get_secret_value()); dp=Dispatcher(); dp.include_router(build_router(settings,sessions,agent,llm,rag,redis))

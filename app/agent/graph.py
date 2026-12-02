@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
 from pydantic import ValidationError
-from app.agent.tools import TOOLS, READ_ONLY
+from app.agent.tools import TOOLS, READ_ONLY, HUMAN_ONLY
 from app.agent.router import classify, next_agent
 from app.agent.orchestrator import choose_model, can_parallel, receipt_answer
 from app.agent.state import Flows
@@ -119,7 +119,7 @@ class Agent:
 
     async def _run_graph(self,user,family,text,history,rid,outcomes,details):
         settings=self.llm.settings
-        context=f'Роль: {user.role}. Класс: {user.grade or "не указан"}. Сейчас: {datetime.now(ZoneInfo(family.timezone)).isoformat()}. Город: {family.city}.'
+        context=f'Роль: {user.role}. Класс: {user.grade or "не указан"}. Сейчас: {datetime.now(ZoneInfo(family.timezone)).isoformat()}. Город берется инструментом из профиля.'
         # Exact conversational shortcuts, not a heuristic for family actions.
         greeting = {'привет':'Привет!', 'здравствуйте':'Здравствуйте!', 'спасибо':'Пожалуйста!'}
         if text.strip().lower().rstrip('!.') in greeting:
@@ -160,7 +160,7 @@ class Agent:
             return {'active_group':decision.group,'instruction':decision.instruction,'model_name':model_name,'next_node':'model','handoff_start':len(outcomes)}
 
         def allowed_defs(groups,read_only=False):
-            definitions=[t.definition() for t in TOOLS.values() if user.role in t.roles and t.group in groups
+            definitions=[t.definition() for t in TOOLS.values() if user.role in t.roles and t.group in groups and t.name not in HUMAN_ONLY
                     and (not read_only or t.name in READ_ONLY or t.name=='get_tasks')]
             if definitions:
                 definitions.append(TOOLS['request_clarification'].definition())

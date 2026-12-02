@@ -1,7 +1,7 @@
 from datetime import datetime,timedelta,time,timezone
 from zoneinfo import ZoneInfo
 from sqlalchemy import select, and_, or_
-from app.domain.models import Family,Task,TaskOccurrence,Event,EventChange,Notification,User,ReminderRule,now
+from app.domain.models import Family,Task,TaskOccurrence,Event,EventChange,Notification,User,ReminderRule,ParentChildLink,now
 from app.domain.services import materialize,enqueue,matches
 
 async def tick(sessions,bot):
@@ -22,7 +22,7 @@ async def tick(sessions,bot):
         for e in events:
             users=(await s.scalars(select(User).where(User.family_id==e.family_id))).all()
             for u in users:
-                if e.calendar=='family' or u.role=='parent' or u.id==e.child_id:
+                if (e.calendar=='family' and e.child_id is None) or (e.calendar=='school' and (u.role=='child' and u.id==e.child_id or u.role=='parent' and e.child_id is not None and await s.get(ParentChildLink,(u.id,e.child_id)))):
                     await enqueue(s,u.id,f'📅 Скоро: {e.title}',key=f'event:{e.id}:{int(e.starts_at.timestamp())}:{u.id}')
     for _ in range(25):
         async with sessions.begin() as s:

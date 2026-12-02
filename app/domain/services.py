@@ -2,9 +2,10 @@ import hashlib
 import secrets
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
-from sqlalchemy import select, or_, and_
+from sqlalchemy import select, or_, and_, func, delete
 from sqlalchemy.dialects.postgresql import insert
 from app.domain.models import *
+from app.security import valid_city
 
 class DomainError(Exception):
     def __init__(self, message, code='error'):
@@ -46,23 +47,58 @@ async def finish_event_change(s,c,status):
         row.updated_at=now(); row.revision+=1; row.payload={**row.payload,'decision':status}
 
 class Accounts:
-    def __init__(self,s): self.s=s
-    async def register_parent(self,uid,name,city,tz):
+    def __init__(self,s,settings=None): self.s=s; self.settings=settings
+    async def register_parent(self,uid,name,city,tz,*,demo=False):
         require(not await self.s.get(User,uid),'Аккаунт уже зарегистрирован.')
-        f=Family(city=city,timezone=tz); self.s.add(f); await self.s.flush()
-        self.s.add(User(id=uid,family_id=f.id,role='parent',name=name[:80]))
+        require(valid_city(city),'Укажите только название города.')
+        ZoneInfo(tz)
+        f=Family(city=city,timezone=tz,is_demo=demo); self.s.add(f); await self.s.flush()
+        self.s.add(User(id=uid,family_id=f.id,role='parent',name='Родитель' if demo else name[:80])); await self.s.flush()
+        return f.id
+    async def parent_family(self,uid):
+        u=await self.s.get(User,uid); require(u and u.role=='parent')
+        f=await self.s.get(Family,u.family_id,with_for_update=True); require(f)
+        u=await self.s.get(User,uid,populate_existing=True); require(u and u.family_id==f.id and u.role=='parent')
+        return u,f
     async def invite(self,uid,role):
-        u=await self.s.get(User,uid); require(u and u.role=='parent'); require(role in ('child','parent'))
+        u,f=await self.parent_family(uid); require(role in ('child','parent'))
+        live=(Invite.family_id==f.id,Invite.used.is_(False),Invite.revoked.is_(False),Invite.expires_at>now())
+        count=await self.s.scalar(select(func.count()).select_from(Invite).where(*live))
+        require(count<getattr(self.settings,'max_active_invites',10),'Слишком много активных приглашений.')
+        if f.is_demo:
+            require(self.settings is None or self.settings.demo_mode,'Демо отключено.')
+            require(role=='child','В демосемье только один проверяющий-родитель.')
+            members=await self.s.scalar(select(func.count()).select_from(User).where(User.family_id==f.id))
+            require(members+count<getattr(self.settings,'demo_max_members',2),'Лимит демосемьи достигнут.')
         token=secrets.token_urlsafe(18)
-        self.s.add(Invite(digest=hashlib.sha256(token.encode()).hexdigest(),family_id=u.family_id,role=role,expires_at=now()+timedelta(minutes=30)))
+        self.s.add(Invite(digest=hashlib.sha256(token.encode()).hexdigest(),family_id=u.family_id,role=role,creator_id=u.id,expires_at=now()+timedelta(minutes=30)))
         return token
+    async def invitations(self,uid):
+        _,f=await self.parent_family(uid)
+        rows=(await self.s.scalars(select(Invite).where(Invite.family_id==f.id,Invite.expires_at>now(),Invite.used.is_(False),Invite.revoked.is_(False)).order_by(Invite.created_at.desc()))).all()
+        return [{'id':x.digest[:16],'role':x.role,'expires_at':x.expires_at.astimezone(ZoneInfo(f.timezone)).strftime('%d.%m %H:%M')} for x in rows]
+    async def revoke(self,uid,ident):
+        _,f=await self.parent_family(uid)
+        require(len(ident)==16 and all(c in '0123456789abcdef' for c in ident),'Неверный ID приглашения.')
+        rows=(await self.s.scalars(select(Invite).where(Invite.family_id==f.id,Invite.digest.startswith(ident)).with_for_update())).all()
+        require(len(rows)==1 and not rows[0].used and not rows[0].revoked and rows[0].expires_at>now(),'Приглашение недоступно.')
+        rows[0].revoked=True
     async def join(self,uid,name,token,grade=None):
         require(not await self.s.get(User,uid),'Аккаунт уже зарегистрирован.')
-        inv=await self.s.get(Invite,hashlib.sha256(token.encode()).hexdigest(),with_for_update=True)
-        require(inv and not inv.used and inv.expires_at>now(),'Код недействителен или истек.')
-        # serialize family membership changes to guarantee cross-links
-        await self.s.get(Family,inv.family_id,with_for_update=True)
-        u=User(id=uid,name=name[:80],family_id=inv.family_id,role=inv.role,grade=grade if inv.role=='child' else None)
+        require(isinstance(token,str) and 1<=len(token)<=128,'Код недействителен или истек.')
+        digest=hashlib.sha256(token.encode()).hexdigest()
+        # Lock family before invite, consistent with invite/revoke/delete.
+        first=await self.s.get(Invite,digest); require(first,'Код недействителен или истек.')
+        f=await self.s.get(Family,first.family_id,with_for_update=True); require(f,'Код недействителен или истек.')
+        inv=await self.s.get(Invite,digest,with_for_update=True,populate_existing=True)
+        require(inv and not inv.used and not inv.revoked and inv.expires_at>now(),'Код недействителен или истек.')
+        require(inv.role in ('child','parent'))
+        if f.is_demo:
+            require(self.settings is None or self.settings.demo_mode,'Демо отключено.')
+            members=await self.s.scalar(select(func.count()).select_from(User).where(User.family_id==f.id))
+            require(inv.role=='child' and members<getattr(self.settings,'demo_max_members',2),'Лимит демосемьи достигнут.')
+        require(inv.role!='child' or (grade is None or 1<=grade<=11),'Класс от 1 до 11.')
+        u=User(id=uid,name=('Школьник' if inv.role=='child' else 'Родитель') if f.is_demo else name[:80],family_id=inv.family_id,role=inv.role,grade=grade if inv.role=='child' else None)
         self.s.add(u); await self.s.flush(); inv.used=True
         others=(await self.s.scalars(select(User).where(User.family_id==u.family_id,User.role!=u.role))).all()
         for other in others:
@@ -70,24 +106,28 @@ class Accounts:
         return u.role
 
 class Services:
-    def __init__(self,s,user,family): self.s=s; self.u=user; self.f=family
+    def __init__(self,s,user,family):
+        require(user and family and user.family_id==family.id and user.role in ('parent','child'))
+        self.s=s; self.u=user; self.f=family
     @property
     def today(self): return datetime.now(ZoneInfo(self.f.timezone)).date()
     def parent(self): require(self.u.role=='parent')
     def child(self): require(self.u.role=='child')
     async def children(self):
         self.parent()
-        rows=(await self.s.scalars(select(User).join(ParentChildLink,ParentChildLink.child_id==User.id).where(ParentChildLink.parent_id==self.u.id,User.family_id==self.f.id))).all()
+        rows=(await self.s.scalars(select(User).join(ParentChildLink,ParentChildLink.child_id==User.id).where(ParentChildLink.parent_id==self.u.id,User.family_id==self.f.id,User.role=='child'))).all()
         return [{'id':x.public_id,'label':f'Школьник {i+1}','grade':x.grade} for i,x in enumerate(sorted(rows,key=lambda item:item.public_id))]
     async def target(self,child_id=None):
         if self.u.role=='child':
             require(child_id is None or str(child_id)==self.u.public_id); return self.u.id
+        self.parent()
         children=await self.children()
         if child_id is None:
             require(len(children)==1,'Выберите школьника из списка детей.','clarification_required'); child_id=children[0]['id']
-        require(str(child_id) in [x['id'] for x in children]); return await self.s.scalar(select(User.id).where(User.public_id==child_id,User.family_id==self.f.id))
+        require(str(child_id) in [x['id'] for x in children]); cid=await self.s.scalar(select(User.id).where(User.public_id==child_id,User.family_id==self.f.id,User.role=='child')); require(cid is not None); return cid
     async def parents(self):
-        return (await self.s.scalars(select(ParentChildLink.parent_id).where(ParentChildLink.child_id==self.u.id))).all()
+        self.child()
+        return (await self.s.scalars(select(ParentChildLink.parent_id).join(User,User.id==ParentChildLink.parent_id).where(ParentChildLink.child_id==self.u.id,User.family_id==self.f.id,User.role=='parent'))).all()
     async def tasks(self,child_id=None):
         cid=await self.target(child_id)
         tasks=(await self.s.scalars(select(Task).where(Task.family_id==self.f.id,Task.child_id==cid,Task.active.is_(True)))).all()
@@ -101,9 +141,13 @@ class Services:
         t=Task(family_id=self.f.id,creator_id=self.u.id,child_id=cid,description=description[:400],start_date=start,recurrence=recurrence,weekdays=weekdays or [],local_time=clock[:5],reminder_minutes=reminder)
         self.s.add(t); await self.s.flush(); await materialize(self.s,t,self.f,start)
         return {'task_id':t.id,'description':t.description}
+    async def linked_child(self,uid):
+        child=await self.s.get(User,uid)
+        require(child and child.role=='child' and child.family_id==self.f.id)
+        return await self.target(child.public_id)
     async def occurrence(self,oid):
         row=(await self.s.execute(select(TaskOccurrence,Task).join(Task).where(TaskOccurrence.id==oid,Task.family_id==self.f.id).with_for_update(of=TaskOccurrence))).first()
-        require(row is not None,'Задание не найдено.','not_found'); o,t=row; await self.target((await self.s.get(User,t.child_id)).public_id); return o,t
+        require(row is not None,'Задание не найдено.','not_found'); o,t=row; await self.linked_child(t.child_id); return o,t
     async def done(self,oid):
         self.child(); o,t=await self.occurrence(oid); require(t.active and o.day<=self.today,'Задание недоступно.')
         if o.status=='done' or o.status=='confirmed': return {'id':oid,'status':o.status}
@@ -119,9 +163,9 @@ class Services:
     async def skip(self,oid):
         self.parent(); o,t=await self.occurrence(oid); require(o.status=='active'); o.status='skipped'; return {'id':oid,'status':o.status}
     async def cancel_task(self,task_id):
-        self.parent(); t=await self.s.get(Task,task_id,with_for_update=True); require(t and t.family_id==self.f.id); await self.target((await self.s.get(User,t.child_id)).public_id); t.active=False; return {'task_id':task_id,'active':False}
+        self.parent(); t=await self.s.get(Task,task_id,with_for_update=True); require(t and t.family_id==self.f.id); await self.linked_child(t.child_id); t.active=False; return {'task_id':task_id,'active':False}
     async def change_recurrence(self,task_id,recurrence,weekdays=None):
-        self.parent(); t=await self.s.get(Task,task_id,with_for_update=True); require(t and t.family_id==self.f.id); await self.target((await self.s.get(User,t.child_id)).public_id)
+        self.parent(); t=await self.s.get(Task,task_id,with_for_update=True); require(t and t.family_id==self.f.id); await self.linked_child(t.child_id)
         require(t.active and recurrence in ('daily','weekly','weekdays')); require(recurrence!='weekdays' or (weekdays and all(0<=d<=6 for d in weekdays)))
         t.recurrence=recurrence; t.weekdays=weekdays or []; t.start_date=self.today
         rows=(await self.s.scalars(select(TaskOccurrence).where(TaskOccurrence.task_id==t.id,TaskOccurrence.day>self.today,TaskOccurrence.status=='active'))).all()
@@ -144,7 +188,7 @@ class Services:
     async def events(self,day,days=1,calendar='both',child_id=None):
         require(1<=days<=7 and calendar in ('both','school','family')); start=local_dt(day+'T00:00',self.f.timezone); end=local_dt((date.fromisoformat(day)+timedelta(days=days)).isoformat()+'T00:00',self.f.timezone)
         cond=[]
-        if calendar in ('both','family'): cond.append(Event.calendar=='family')
+        if calendar in ('both','family'): cond.append(and_(Event.calendar=='family',Event.child_id.is_(None)))
         if calendar in ('both','school'):
             if self.u.role=='parent' and child_id is None:
                 ids=[await self.target(x['id']) for x in await self.children()]
@@ -158,13 +202,17 @@ class Services:
         self.s.add(e); await self.s.flush(); return {'id':e.id,'title':e.title,'time':dt.astimezone(ZoneInfo(self.f.timezone)).isoformat()}
     async def calendar_target(self,event_id):
         e=await self.s.get(Event,event_id,with_for_update=True); require(e and e.family_id==self.f.id and not e.cancelled,'Событие не найдено.','not_found')
-        if e.child_id: await self.target((await self.s.get(User,e.child_id)).public_id)
+        if e.calendar=='school':
+            require(e.child_id is not None)
+            child=await self.s.get(User,e.child_id); require(child and child.family_id==self.f.id and child.role=='child')
+            await self.target(child.public_id)
+        else: require(e.calendar=='family' and e.child_id is None)
         return e
     async def event_change(self,event_id,action,new_time=None,*,approval_hours=24):
         e=await self.calendar_target(event_id); require(action in ('move','cancel'))
         dt=local_dt(new_time,self.f.timezone) if action=='move' else None
         require(e.starts_at>now() and (dt is None or dt>now()),'Время уже прошло.','conflict')
-        creator=await self.s.get(User,e.creator_id)
+        creator=await self.s.get(User,e.creator_id); require(creator and creator.family_id==self.f.id and creator.role in ('parent','child'))
         if creator.role=='parent' and creator.id!=self.u.id:
             # Reuse an identical live request rather than send duplicate notifications.
             q=select(EventChange).where(EventChange.event_id==e.id,EventChange.requester_id==self.u.id,
@@ -192,12 +240,14 @@ class Services:
         if c.status!='pending': return {'id':change_id,'status':c.status,'already_decided':True}
         requester=await self.s.get(User,c.requester_id)
         linked=True
-        if requester and e.child_id:
-            if requester.role=='child': linked=requester.id==e.child_id
-            elif requester.role=='parent': linked=bool(await self.s.get(ParentChildLink,(requester.id,e.child_id)))
+        if requester and e.calendar=='school':
+            child=await self.s.get(User,e.child_id) if e.child_id else None
+            linked=bool(child and child.role=='child' and child.family_id==self.f.id and await self.s.get(ParentChildLink,(self.u.id,e.child_id)))
+            if requester.role=='child': linked=linked and requester.id==e.child_id
+            elif requester.role=='parent': linked=linked and bool(await self.s.get(ParentChildLink,(requester.id,e.child_id)))
             else: linked=False
         if c.expires_at<=now(): status='expired'
-        elif not linked or not requester or requester.family_id!=self.f.id or e.cancelled or e.version!=c.expected_version or e.starts_at<=now() or (c.action=='move' and (not c.new_time or c.new_time<=now())): status='stale'
+        elif e.calendar not in ('school','family') or (e.calendar=='family' and e.child_id is not None) or c.action not in ('move','cancel') or not linked or not requester or requester.role not in ('child','parent') or requester.family_id!=self.f.id or e.cancelled or e.version!=c.expected_version or e.starts_at<=now() or (c.action=='move' and (not c.new_time or c.new_time<=now())): status='stale'
         elif not accept: status='rejected'
         else:
             if c.action=='cancel': e.cancelled=True
@@ -219,7 +269,7 @@ class Services:
         r=await self.s.get(ReminderRule,rule_id,with_for_update=True); require(r and r.user_id==self.u.id,'Напоминание не найдено.','not_found'); r.active=False
         return {'id':rule_id,'active':False}
     async def city(self,city):
-        self.parent(); self.f.city=city[:100]; return {'city':self.f.city}
+        self.parent(); require(valid_city(city),'Укажите только название города, без адреса и координат.'); self.f.city=city.strip(); return {'city':self.f.city}
     async def reports(self,child_id=None):
         self.parent(); cid=await self.target(child_id)
         rows=(await self.s.execute(select(TaskOccurrence,Task).join(Task).where(Task.child_id==cid,Task.family_id==self.f.id).order_by(TaskOccurrence.id.desc()).limit(20))).all()
