@@ -1,0 +1,62 @@
+"""Routing policy and factual presentation of committed results."""
+import json
+from app.agent.tools import TOOLS, READ_ONLY
+
+GROUP_GUIDANCE = {
+    'family':'Работай с поручениями, покупками и отчетами через инструменты family.',
+    'calendar':'Работай с дневником, календарями, погодой и напоминаниями через calendar.',
+    'tutor':'Для обучения используй tutor; не решай домашнее задание за ученика.',
+}
+
+LABELS = {'create_task':'Поручение создано', 'create_calendar_event':'Событие создано',
+    'set_reminder':'Напоминание запланировано', 'set_recurring_reminder':'Регулярное напоминание создано',
+    'add_to_shopping_list':'Покупка добавлена', 'mark_task_done':'Поручение отмечено',
+    'confirm_task':'Подтверждение поручения', 'change_calendar_event':'Изменение события',
+    'approve_calendar_change':'Решение по согласованию', 'change_shopping_item':'Изменение покупки',
+    'cancel_task_series':'Серия отменена', 'skip_occurrence':'Экземпляр пропущен',
+    'change_recurrence':'Правило повторения изменено', 'cancel_recurring_reminder':'Напоминание отменено',
+    'set_city':'Город обновлен', 'get_tasks':'Поручения', 'get_children':'Школьники',
+    'get_shopping_list':'Покупки', 'get_calendar_events':'Календарь', 'get_diary_schedule':'Расписание',
+    'get_homework':'Домашние задания', 'get_weather':'Погода', 'get_reports':'Отчеты',
+    'get_recurring_reminders':'Напоминания', 'get_pending_questions':'Учебная сессия',
+    'explain_homework_topic':'Учебная сессия создана', 'evaluate_control_answers':'Результат проверки'}
+
+
+def choose_model(settings, route):
+    if route is None or route.complexity=='complex' or len(route.groups)>1:
+        return settings.agent_model
+    # The tutor tool selects its own teaching model; simple controller calls can use 10B.
+    # Tutor tool schemas require the separate tutor capability check as well.
+    if route.groups==['tutor'] and not settings.tutor_small_verified: return settings.agent_model
+    if not route.needs_tools or settings.router_tools_verified: return settings.router_model
+    return settings.agent_model
+
+
+def can_parallel(names):
+    return bool(names) and all(name in READ_ONLY for name in names)
+
+
+def render(name, data):
+    label=LABELS.get(name,name)
+    if isinstance(data,dict) and 'error' in data: return f'Не выполнено или не подтверждено ({name}): {data["error"]}'
+    if isinstance(data,dict) and 'pending_approval' in data:
+        return f'Запрос на согласование №{data["pending_approval"]} создан. Само событие пока не изменено.'
+    if name=='explain_homework_topic' and isinstance(data,dict):
+        questions='\n'.join(f'{i}. {q}' for i,q in enumerate(data.get('questions',[]),1))
+        sources='\n'.join(f'{x["title"]}, стр. {x["page"]}' for x in data.get('sources',[]))
+        return f'{data.get("explanation", "")}\n\nСессия №{data.get("session_id")}\n{questions}'+ ('\nИсточники:\n'+sources if sources else '')
+    if name=='evaluate_control_answers' and isinstance(data,dict):
+        return f'Результат: {data.get("score")}/{data.get("max_score")}\n{data.get("feedback", "")}'
+    if isinstance(data,dict):
+        fields={'description':'описание','title':'название','time':'время','scheduled':'время','id':'ID','task_id':'ID поручения','status':'статус','action':'действие','city':'город','recurrence':'повторение','active':'активно','effective_from':'с даты'}
+        return label+': '+', '.join(f'{fields.get(k,k)}: {v}' for k,v in data.items())
+    if isinstance(data,list):
+        if not data: return label+': нет записей.'
+        return label+':\n'+'\n'.join('• '+', '.join(str(v) for v in x.values()) if isinstance(x,dict) else '• '+str(x) for x in data)
+    return label+': '+json.dumps(data,ensure_ascii=False,default=str)
+
+
+def receipt_answer(results, reason=''):
+    lines=[render(name,data) for name,data in results]
+    if reason: lines.append(reason)
+    return '\n\n'.join(lines) or 'Не удалось завершить запрос. Уточните его или повторите позже.'

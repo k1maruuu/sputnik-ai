@@ -68,3 +68,8 @@ class Registry:
             return await weather(svc.f.city,parsed['day'])
         if t.group=='tutor': return await getattr(self.tutor,t.method)(svc,**parsed)
         return await getattr(svc,t.method)(**parsed)
+
+# Only these methods are safe to run concurrently in independent DB sessions.
+READ_ONLY = frozenset({'get_children','get_shopping_list','get_calendar_events',
+    'get_recurring_reminders','get_diary_schedule','get_homework','get_weather',
+    'get_reports','get_pending_questions'})

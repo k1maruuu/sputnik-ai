@@ -107,3 +107,21 @@ class ReminderRule(Base):
     recurrence: Mapped[str] = mapped_column(String(20))
     weekdays: Mapped[list] = mapped_column(JSON, default=list)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+class AgentRequest(Base):
+    __tablename__ = 'agent_requests'
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), index=True)
+    family_id: Mapped[int] = mapped_column(ForeignKey('families.id', ondelete='CASCADE'))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    status: Mapped[str] = mapped_column(String(20), default='running')
+    answer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    trace: Mapped[dict] = mapped_column(JSON, default=dict)
+
+class AgentOperation(Base):
+    __tablename__ = 'agent_operations'
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_id: Mapped[str] = mapped_column(ForeignKey('agent_requests.id', ondelete='CASCADE'), index=True)
+    tool: Mapped[str] = mapped_column(String(80))
+    result: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

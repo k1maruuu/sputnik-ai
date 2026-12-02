@@ -183,14 +183,17 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         try:
             async with sessions() as s: u,f=await account(m,s)
             # Prevent overlapping tool loops by the same Telegram user, even across callbacks.
-            async with redis.lock(f'lock:{m.from_user.id}',timeout=300,blocking_timeout=1):
+            async with redis.lock(f'lock:{m.from_user.id}',timeout=settings.agent_timeout+60,blocking_timeout=1):
                 history=json.loads(await redis.get(key) or '[]')
-                result=await asyncio.wait_for(agent.run(u,f,text,history),240)
+                result=await agent.run(u,f,text,history,request_id=f"telegram:{m.chat.id}:{m.message_id}")
                 history=(history+[{'role':'user','content':text},{'role':'assistant','content':result}])[-8:]
                 await redis.set(key,json.dumps(history,ensure_ascii=False),ex=86400)
             await answer(m,result)
             if u.voice_reply:
-                try: await m.answer_audio(BufferedInputFile(await llm.speech(result),filename='zaychik.wav'))
+                try:
+                    if await llm.budget_mode() in ('critical','exhausted','unknown'):
+                        await m.answer('Озвучивание временно отключено для экономии квоты.'); return
+                    await m.answer_audio(BufferedInputFile(await llm.speech(result),filename='zaychik.wav'))
                 except Exception: await m.answer('Озвучивание временно недоступно.')
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось завершить запрос. Если он изменял данные, проверьте их перед повтором. /help')

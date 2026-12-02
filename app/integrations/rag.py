@@ -36,5 +36,7 @@ class Rag:
         exists=await s.scalar(text('SELECT 1 FROM document_chunks WHERE family_id=:family AND model=:model LIMIT 1'),{'family':family_id,'model':model})
         if not exists: return []
         v=(await self.llm.embed([query]))[0]
-        rows=await s.execute(text('SELECT title,page,content FROM document_chunks WHERE family_id=:family AND model=:model AND vector_dims(embedding)=:dim ORDER BY embedding <=> CAST(:v AS vector) LIMIT 4'),dict(family=family_id,model=model,dim=len(v),v=vector_literal(v)))
+        mode=await self.llm.budget_mode()
+        limit=2 if mode=='critical' else 3 if mode in ('economy','unknown') else 4
+        rows=await s.execute(text('SELECT title,page,content FROM document_chunks WHERE family_id=:family AND model=:model AND vector_dims(embedding)=:dim ORDER BY embedding <=> CAST(:v AS vector) LIMIT :limit'),dict(family=family_id,model=model,dim=len(v),v=vector_literal(v),limit=limit))
         return [dict(x) for x in rows.mappings()]
