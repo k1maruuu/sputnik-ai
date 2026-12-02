@@ -15,6 +15,7 @@ from app.domain.services import Accounts,Services,DomainError,require
 from app.integrations.weather import weather
 from app.integrations.llm import UsageTrace, trace_context
 from app.integrations.diary import seed_demo
+from app.integrations.rag import parse_metadata
 from app.domain.privacy import deletion_scope, erase
 from app.bot.security import SecurityMiddleware
 from app.security import redact_text, model_secrets
@@ -143,7 +144,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             p=json.loads(raw); require(secrets.compare_digest(p['digest'],hashlib.sha256(args(m).encode()).hexdigest()),'Неверный код подтверждения.')
             async with sessions.begin() as s:
                 members=await erase(s,m.from_user.id,p['mode'],p['family'],p['members'])
-                keys=[k for uid in members for k in (f'chat:{uid}',f'security:delete:{uid}')]
+                keys=[k for uid in members for k in (f'chat:{uid}',f'security:delete:{uid}',f'rag:delete:{uid}')]
                 await redis.delete(*keys)  # fail closed before committing DB erasure
             await m.answer('Данные удалены из приложения. /start')
         except DomainError as e: await m.answer(str(e))
@@ -380,7 +381,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 await m.answer(f"Учёба #{sid} · вопрос {result['number']}/{result['total']}\n{result['question']}\n\nОтветь на это сообщение или /study_answer {sid} {result['number']} твой ответ.",reply_markup=ForceReply())
             elif status=='EXPLAINING':
                 sources='\n'.join(f"{x['title']}, стр. {x['page']}" for x in result.get('sources',[]))
-                await answer(m,(result.get('explanation') or 'Старое объяснение не сохранено.')+('\nИсточники:\n'+sources if sources else '')+f'\n\nГотов? /study_ready {sid}\nДругое объяснение: /study_explain {sid}\nОтмена: /study_cancel {sid}')
+                await answer(m,(result.get('explanation') or 'Старое объяснение не сохранено.')+('\nНайденные материалы учебников:\n'+sources if sources else '\nМатериалы учебника не найдены или недоступны; объяснение основано на общих знаниях модели.')+f'\n\nГотов? /study_ready {sid}\nДругое объяснение: /study_explain {sid}\nОтмена: /study_cancel {sid}')
             elif status=='COMPLETED':
                 grade=result['result']; percent=grade.get('percent',round(100*grade['score']/grade['max_score']))
                 await answer(m,f"Результат: {grade['score']}/{grade['max_score']} ({percent}%)\nПо вопросам: {', '.join(map(str,grade.get('points',[])))}\n{grade.get('feedback','')}\n{grade.get('recommendations','')}\nПовторить тему: /homework тема")
@@ -425,18 +426,66 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             if not await study_reply(m,text): await talk(m,text)
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось распознать голосовое сообщение.')
+    @r.message(Command('books'))
+    async def books(m:Message):
+        async def get(svc):
+            docs=await rag.list_documents(svc.s,svc.u)
+            if not docs:
+                return 'В семье пока нет учебников. Отправьте PDF с подписью: 6 | Математика.'
+            states={'pending':'в очереди','indexing':'индексируется','ready':'готов','failed':'ошибка'}
+            lines=['Учебники семьи:']
+            for d in docs:
+                metadata=f'{d.grade} класс, {d.subject}' if d.grade and d.subject else 'предмет/класс не указаны'
+                lines.append(f'{d.id}. {d.title} — {metadata} — {states[d.status]} ({d.indexed_count}/{d.chunk_count})'+(f'\n{d.error}' if d.error else ''))
+            lines.append('Удалить: /book_delete ID. При ошибке загрузите исходный PDF повторно.')
+            return '\n'.join(lines)
+        await execute(m,get)
+
+    @r.message(Command('book_delete'))
+    async def book_delete(m:Message):
+        try:
+            ident=int(args(m))
+            require(ident>0,'Укажите ID учебника: /book_delete ID.')
+            async with sessions() as s:
+                u,_=await account(m,s)
+                doc=next((d for d in await rag.list_documents(s,u) if d.id==ident),None)
+                require(doc,'Учебник не найден.')
+            await redis.set(f'rag:delete:{m.from_user.id}',str(ident),ex=settings.deletion_confirmation_seconds)
+            await m.answer(f'Удалить учебник «{doc.title}» для всей семьи?\nДля подтверждения: /book_delete_confirm {ident}')
+        except DomainError as e: await m.answer(str(e))
+        except (ValueError,TypeError): await m.answer('Укажите ID учебника: /book_delete ID.')
+        except Exception: await m.answer('Сервис временно недоступен.')
+
+    @r.message(Command('book_delete_confirm'))
+    async def book_delete_confirm(m:Message):
+        async def remove(svc):
+            ident=int(args(m)); require(ident>0,'Укажите ID учебника.')
+            key=f'rag:delete:{m.from_user.id}'
+            require(await redis.get(key)==str(ident),'Подтверждение отсутствует или истекло. /book_delete ID')
+            await rag.delete_document(svc.s,svc.u,ident)
+            await redis.delete(key)
+            return 'Учебник удалён из базы знаний семьи.'
+        await execute(m,remove)
+
     @r.message(F.document)
     async def document(m:Message):
         try:
-            async with sessions() as s: u,_=await account(m,s); require(u.role=='parent','Учебник загружает родитель.')
-            doc=m.document; require((doc.file_name or '').lower().endswith('.pdf') and doc.file_size is not None and doc.file_size<=settings.max_pdf_bytes,'Загрузите PDF до 8 МБ.')
+            async with sessions() as s: await account(m,s)
+            subject,grade=parse_metadata(m.caption)
+            doc=m.document
+            require((doc.file_name or '').lower().endswith('.pdf') and doc.file_size is not None and doc.file_size<=settings.max_pdf_bytes,f'Загрузите PDF до {settings.max_pdf_bytes//1024//1024} МБ.')
             data=io.BytesIO(); await m.bot.download(doc,destination=data)
             require(len(data.getvalue())<=settings.max_pdf_bytes and data.getvalue().startswith(b'%PDF-'),'Файл не является PDF.')
-            await m.answer('Индексирую учебник. Не загружайте личные документы: текст учебника обрабатывается внешней моделью.')
-            async with sessions.begin() as s: u,_=await account(m,s); count=await rag.ingest(s,u,doc.file_name,data.getvalue())
-            await m.answer(f'Учебник добавлен. Фрагментов: {count}.')
+            async with sessions.begin() as s:
+                u,_=await account(m,s)
+                book,queued=await rag.ingest(s,u,doc.file_name,data.getvalue(),subject,grade)
+                ident,count=book.id,book.chunk_count
+            if queued:
+                await m.answer(f'Учебник №{ident} принят в очередь: {count} фрагментов. Статус: /books. Не загружайте личные документы: текст учебника обрабатывается внешней моделью.')
+            else:
+                await m.answer(f'Этот PDF уже есть в вашей семье (№{ident}). Повторная индексация не запущена. /books')
         except DomainError as e: await m.answer(str(e))
-        except Exception: await m.answer('Не удалось обработать PDF. Проверьте текстовый слой и квоту.')
+        except Exception: await m.answer('Не удалось принять PDF. Попробуйте позже.')
     @r.message(F.text)
     async def text_message(m:Message):
         if m.text.startswith('/'): await m.answer('Неизвестная команда. /help')

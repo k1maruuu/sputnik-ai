@@ -1,7 +1,7 @@
 """Explicit, transactional erasure. Never exposed as an LLM tool."""
-from sqlalchemy import select, delete, or_, and_, text, func, cast, String
+from sqlalchemy import select, delete, or_, and_, func, cast, String
 from app.domain.models import (User, Family, Invite, ParentChildLink, Event, EventChange,
-    Task, TaskOccurrence, TaskComment, HomeworkSession, Notification, ReminderRule, ShoppingItem, DialogFlow, AgentRequest)
+    Task, TaskOccurrence, TaskComment, HomeworkSession, Notification, ReminderRule, ShoppingItem, DialogFlow, AgentRequest, Document)
 from app.domain.services import require
 
 
@@ -58,9 +58,9 @@ async def erase(s, uid, mode, expected_family, expected_members):
     await s.execute(delete(ParentChildLink).where(or_(ParentChildLink.parent_id.in_(ids),ParentChildLink.child_id.in_(ids))))
     if whole:
         await s.execute(delete(ShoppingItem).where(ShoppingItem.family_id==fid))
-        await s.execute(text('DELETE FROM document_chunks WHERE family_id=:fid'),{'fid':fid})
+        await s.execute(delete(Document).where(Document.family_id==fid))
     else:
-        await s.execute(text('DELETE FROM document_chunks WHERE family_id=:fid AND uploader_id=:uid'),{'fid':fid,'uid':uid})
+        await s.execute(delete(Document).where(Document.family_id==fid,Document.uploader_id==uid))
     await s.execute(delete(User).where(User.id.in_(ids)))
     if whole: await s.execute(delete(Family).where(Family.id==fid))
     return members

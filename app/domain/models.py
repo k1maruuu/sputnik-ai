@@ -187,3 +187,27 @@ class DiaryEntry(Base):
     clock: Mapped[str | None] = mapped_column(String(5), nullable=True)
     end_clock: Mapped[str | None] = mapped_column(String(5), nullable=True)
     content: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class Document(Base):
+    __tablename__ = 'documents'
+    __table_args__ = (
+        UniqueConstraint('family_id', 'sha256', name='uq_documents_family_sha256'),
+        CheckConstraint("status IN ('pending','indexing','ready','failed')", name='ck_documents_status'),
+        CheckConstraint('grade IS NULL OR grade BETWEEN 1 AND 11', name='ck_documents_grade'),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    family_id: Mapped[int] = mapped_column(ForeignKey('families.id', ondelete='CASCADE'), index=True)
+    uploader_id: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'), nullable=True)
+    title: Mapped[str] = mapped_column(Text)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    subject: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    grade: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(10), default='pending')
+    pending_chunks: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    chunk_count: Mapped[int] = mapped_column(Integer, default=0)
+    indexed_count: Mapped[int] = mapped_column(Integer, default=0)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

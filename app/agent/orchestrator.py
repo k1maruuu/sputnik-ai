@@ -51,7 +51,7 @@ def render(name, data):
         return format_plan(data)
     if name in ('explain_homework_topic','prepare_diary_lesson') and isinstance(data,dict):
         sources='\n'.join(f'{x["title"]}, стр. {x["page"]}' for x in data.get('sources',[]))
-        return f'{data.get("explanation", "")}\n\nСессия №{data.get("session_id")}\nКогда будешь готов: /study_ready {data.get("session_id")}\nДругое объяснение: /study_explain {data.get("session_id")}'+ ('\nИсточники:\n'+sources if sources else '\nМатериалы учебника не найдены; объяснение основано на общих знаниях модели.')
+        return f'{data.get("explanation", "")}\n\nСессия №{data.get("session_id")}\nКогда будешь готов: /study_ready {data.get("session_id")}\nДругое объяснение: /study_explain {data.get("session_id")}'+ ('\nНайденные материалы учебников:\n'+sources if sources else '\nМатериалы учебника не найдены или недоступны; объяснение основано на общих знаниях модели.')
     if name=='get_reports' and isinstance(data,dict):
         from app.bot.views import reports_screen
         return '\n\n'.join(block.render()[0] for block in reports_screen(data))
