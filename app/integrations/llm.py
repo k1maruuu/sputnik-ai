@@ -3,7 +3,6 @@ import asyncio
 import io
 import wave
 import json
-import logging
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -12,8 +11,11 @@ from pydantic import BaseModel, ValidationError, Field
 from app.domain.services import DomainError
 from app.agent.budget import quota_mode
 from app.security import redact_data, redact_text, model_secrets
+from app import observability as obs
 
-log = logging.getLogger(__name__)
+def protocol_failure(model, endpoint):
+    obs.ERRORS.labels('llm_protocol').inc()
+    obs.event('llm.failed', model=model, endpoint=endpoint, status='invalid_response')
 
 class LLMError(DomainError):
     def __init__(self, message, *, fallback=False):
@@ -66,13 +68,16 @@ class LLM:
                 if not all(type(v) is int and v >= 0 for v in values.values()): raise ValueError()
                 self.quota = values
                 self.quota_fresh = True
+                obs.quota_snapshot(self.quota, True, observed=True)
             except LLMError as exc:
-                if not exc.fallback: raise
                 self.quota_fresh = False
-                log.warning('quota.unavailable')
+                obs.quota_snapshot(self.quota, False)
+                if not exc.fallback: raise
+                obs.event('quota.unavailable')
             except ValueError:
                 self.quota_fresh = False
-                log.warning('quota.invalid_response')
+                obs.quota_snapshot(self.quota, False)
+                obs.event('quota.invalid_response')
             self.quota_at = time.monotonic()
             return self.quota
 
@@ -93,7 +98,7 @@ class LLM:
                 if min(self.quota.values()) <= 0:
                     raise LLMError('Конкурсная квота GigaChat исчерпана.')
                 if self.quota['remainingTokens'] <= self.settings.quota_warn_tokens or self.quota['remaining'] <= self.settings.quota_warn_requests:
-                    log.warning('quota.low tokens=%s requests=%s', self.quota['remainingTokens'], self.quota['remaining'])
+                    obs.event('quota.low')
             mode = self._mode()
             if model == self.settings.tutor_model and model not in (self.settings.agent_model, self.settings.router_model):
                 if not self.settings.large_model_enabled or mode != 'normal':
@@ -106,6 +111,7 @@ class LLM:
                 if payload is not None and type(payload.get('max_tokens')) is int:
                     payload['max_tokens'] = min(payload['max_tokens'], self.quota['remainingTokens'])
                 self.quota['remaining'] -= 1
+                obs.quota_snapshot(self.quota, self.quota_fresh)
 
     async def _request(self, method, path, *, timeout, metered=True, binary=False, **kwargs):
         for attempt in range(self.settings.llm_retries+1):
@@ -119,7 +125,12 @@ class LLM:
                     trace.models.append(model)
                     model_stats = trace.by_model.setdefault(model, {'requests':0,'tokens':0,'unknown_usage':0})
                     model_stats['requests'] += 1
+            model = (kwargs.get('json') or kwargs.get('data') or {}).get('model') or 'quota'
+            started = time.monotonic()
             status = None
+            outcome = 'error'
+            reported_tokens = None
+            obs.event('llm.request', model=model, endpoint=path, attempt=attempt+1)
             delay = min(8, 2**attempt)
             try:
                 async with self.slots:
@@ -135,12 +146,16 @@ class LLM:
                         if type(tokens) is int and tokens >= 0:
                             async with self.quota_lock:
                                 if self.quota: self.quota['remainingTokens'] = max(0, self.quota['remainingTokens']-tokens)
+                            reported_tokens = tokens
+                            obs.quota_snapshot(self.quota, self.quota_fresh)
                             if trace: trace.tokens += tokens
                             if model_stats is not None: model_stats['tokens'] += tokens
                         else:
                             self.quota_at = float('-inf')
+                            obs.quota_snapshot(self.quota, False)
                             if trace: trace.unknown_usage += 1
                             if model_stats is not None: model_stats['unknown_usage'] += 1
+                    outcome = 'success'
                     return data
                 if status in (401, 403): raise LLMError('Нет доступа к конкурсному API GigaChat. Проверьте ключ и разрешения.')
                 if status not in (408, 429, 500, 502, 503, 504):
@@ -153,7 +168,21 @@ class LLM:
                         delay = max(delay, wait)
                     except ValueError: pass
             except (httpx.TransportError, TimeoutError): pass
-            log.warning('llm.retry endpoint=%s status=%s attempt=%s', path, status, attempt+1)
+            except asyncio.CancelledError:
+                outcome = 'cancelled'
+                raise
+            finally:
+                duration = time.monotonic()-started
+                obs.LLM_REQUESTS.labels(model,path,outcome).inc()
+                obs.LLM_DURATION.labels(model,path).observe(duration)
+                if metered:
+                    if reported_tokens is None: obs.LLM_UNKNOWN.labels(model).inc()
+                    else: obs.LLM_TOKENS.labels(model).inc(reported_tokens)
+                if outcome != 'success': obs.ERRORS.labels('llm').inc()
+                obs.event('llm.response' if outcome == 'success' else 'llm.failed', model=model,
+                          endpoint=path, status=status if status is not None else outcome,
+                          duration_ms=int(duration*1000), tokens_used=reported_tokens, attempt=attempt+1)
+            obs.event('llm.retry', endpoint=path, status=status, attempt=attempt+1)
             if trace: trace.unknown_usage += 1
             if model_stats is not None: model_stats['unknown_usage'] += 1
             # At low/unknown quota allow at most one retry, never use retries as a cascade.
@@ -187,6 +216,7 @@ class LLM:
             if msg.tool_calls and (len({c.id for c in msg.tool_calls}) != len(msg.tool_calls) or any(c.type!='function' for c in msg.tool_calls)): raise ValueError()
             return msg
         except (KeyError, IndexError, TypeError, ValueError, ValidationError):
+            protocol_failure(model, 'chat/completions')
             raise LLMError('Модель вернула некорректный ответ.', fallback=True)
 
     async def json(self,messages,model=None,max_tokens=1500,timeout=None):
@@ -197,7 +227,9 @@ class LLM:
             data=json.loads(raw)
             if not isinstance(data,dict): raise ValueError()
             return data
-        except (ValueError,TypeError): raise LLMError('Модель вернула некорректный JSON.', fallback=True)
+        except (ValueError,TypeError):
+            protocol_failure(model or self.settings.agent_model, 'chat/completions')
+            raise LLMError('Модель вернула некорректный JSON.', fallback=True)
 
     async def embed(self,texts):
         data=await self._request('POST','embeddings',json={'model':self.settings.embedding_model,'input':[redact_text(t,model_secrets(self.settings)) for t in texts]},timeout=self.settings.llm_timeout)
@@ -207,7 +239,9 @@ class LLM:
             vectors=[x['embedding'] for x in rows]
             if not vectors or not vectors[0] or any(len(v)!=len(vectors[0]) or any(type(n) not in (int,float) for n in v) for v in vectors): raise ValueError()
             return vectors
-        except (KeyError, TypeError, ValueError): raise LLMError('Некорректный ответ Embeddings.')
+        except (KeyError, TypeError, ValueError):
+            protocol_failure(self.settings.embedding_model, 'embeddings')
+            raise LLMError('Некорректный ответ Embeddings.')
 
     async def transcribe(self,data):
         if not data: raise DomainError('Голосовое сообщение пустое.')
@@ -225,10 +259,14 @@ class LLM:
         except (wave.Error,EOFError) as exc:
             raise DomainError('Не удалось прочитать аудио.') from exc
         result=await self._request('POST','audio/transcriptions',data={'model':self.settings.stt_model},files={'file':('voice.wav',wav,'audio/wav')},timeout=self.settings.audio_timeout)
-        if not isinstance(result,dict) or not isinstance(result.get('text'),str) or not result['text'].strip(): raise DomainError('Не удалось распознать речь.')
+        if not isinstance(result,dict) or not isinstance(result.get('text'),str) or not result['text'].strip():
+            protocol_failure(self.settings.stt_model, 'audio/transcriptions')
+            raise DomainError('Не удалось распознать речь.')
         return result['text'].strip()
 
     async def speech(self,text):
         data=await self._request('POST','audio/speech',json={'model':self.settings.tts_model,'input':redact_text(text[:2000],model_secrets(self.settings)),'voice':self.settings.tts_voice,'response_format':'wav'},timeout=self.settings.audio_timeout,binary=True)
-        if not data.startswith(b'RIFF') or data[8:12]!=b'WAVE': raise DomainError('Некорректный ответ синтеза речи.')
+        if not data.startswith(b'RIFF') or data[8:12]!=b'WAVE':
+            protocol_failure(self.settings.tts_model, 'audio/speech')
+            raise DomainError('Некорректный ответ синтеза речи.')
         return data

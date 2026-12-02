@@ -3,6 +3,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select, delete, or_
 from app.domain.models import Family,Task,TaskOccurrence,Event,EventChange,Notification,User,ReminderRule,ParentChildLink,now
 from app.domain.services import recover_task,enqueue,matches,finish_event_change
+from app import observability as obs
 
 
 async def event_visible(s,e,uid):
@@ -120,10 +121,14 @@ async def tick(sessions,bot,recovery_days=14,max_attempts=5):
             n=await s.get(Notification,n.id,with_for_update=True,populate_existing=True)
             if not n or n.status!='pending' or n.due_at>now(): continue
             if not valid:
-                n.status='cancelled'; n.terminal_at=now(); continue
+                n.status='cancelled'; n.terminal_at=now()
+                obs.NOTIFICATIONS.labels('cancelled').inc(); obs.event('notification.cancelled')
+                continue
             cycle_attempts=n.attempts-n.retry_base
             if cycle_attempts>=max_attempts:
-                n.status='failed'; n.terminal_at=now(); continue
+                n.status='failed'; n.terminal_at=now()
+                obs.NOTIFICATIONS.labels('failed').inc(); obs.ERRORS.labels('notification').inc(); obs.event('notification.failed',status='exhausted')
+                continue
             n.attempts+=1; n.last_attempt_at=now()
             try:
                 if rule and rule.morning_summary:
@@ -145,14 +150,18 @@ async def tick(sessions,bot,recovery_days=14,max_attempts=5):
                 else:
                     await bot.send_message(n.recipient_id,n.text[:3900])
             except Exception as exc:
+                obs.NOTIFICATIONS.labels('attempt_failed').inc(); obs.ERRORS.labels('notification').inc()
+                obs.event('notification.failed',status='attempt_failed',attempt=cycle_attempts+1)
                 if cycle_attempts+1>=max_attempts:
                     n.status='failed'; n.terminal_at=now()
+                    obs.NOTIFICATIONS.labels('failed').inc()
                 else:
                     delay=max(min(300,15*2**(cycle_attempts+1)),getattr(exc,'retry_after',0) or 0)
                     n.due_at=now()+timedelta(seconds=delay)
                 # Failed one-off rules remain available for explicit retry/cancellation.
             else:
                 n.status='sent'; n.sent_at=now(); n.terminal_at=n.sent_at
+                obs.NOTIFICATIONS.labels('sent').inc(); obs.event('notification.sent',attempt=cycle_attempts+1)
                 if rule and rule.recurrence=='once': rule.active=False
 
 

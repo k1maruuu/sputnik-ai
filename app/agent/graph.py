@@ -1,7 +1,6 @@
 """Bounded LangGraph supervisor with role-scoped tools and durable receipts."""
 import asyncio
 import json
-import logging
 import time
 from datetime import datetime
 from uuid import uuid4
@@ -21,8 +20,8 @@ from app.agent.budget import compact_history, history_limit, response_limit, sim
 from app.domain.services import DomainError, Services
 from app.domain.models import User, Family
 from app.integrations.llm import LLMError, UsageTrace, trace_context
+from app import observability as obs
 
-log = logging.getLogger(__name__)
 class State(TypedDict):
     messages: list[dict]
     pending: list[dict]
@@ -47,9 +46,25 @@ class Agent:
         self.journal=Journal(sessionmaker)
         self.flows=Flows(sessionmaker,llm.settings,registry,self.journal)
         # A request holds one advisory-lock connection; leave capacity for tools.
-        self.slots=asyncio.Semaphore(3)
+        self.slots=asyncio.Semaphore(llm.settings.agent_concurrency)
 
     async def run(self,user,family,text,history,request_id=None,*,action=None,direct_tool=None):
+        with obs.request_scope():
+            started=time.monotonic(); outcome={'status':'failed'}
+            obs.event('agent.started')
+            try:
+                return await self._run(user,family,text,history,request_id,action=action,direct_tool=direct_tool,outcome=outcome)
+            except asyncio.CancelledError:
+                outcome['status']='cancelled'
+                raise
+            finally:
+                status=outcome['status']; duration=time.monotonic()-started
+                obs.SCENARIOS.labels(status).inc(); obs.AGENT_DURATION.observe(duration)
+                if status in ('failed','partial','cancelled'): obs.ERRORS.labels('agent').inc()
+                obs.event('agent.failed' if status in ('failed','partial','cancelled') else 'agent.completed',
+                          status=status,duration_ms=int(duration*1000))
+
+    async def _run(self,user,family,text,history,request_id=None,*,action=None,direct_tool=None,outcome):
         rid=stable_id(user.id, family.id, request_id or uuid4().hex)
         settings=self.llm.settings
         try:
@@ -60,16 +75,19 @@ class Agent:
                 if not await self.journal.lock(lock_session,rid):
                     raise DomainError('Этот запрос уже обрабатывается.')
                 row, fresh=await self.journal.start(rid,user)
-                if row.answer is not None: return row.answer
+                if row.answer is not None:
+                    outcome['status']='replayed'
+                    return row.answer
                 if not fresh:
                     committed=await self.journal.receipts(rid)
                     if committed:
                         answer=receipt_answer(committed,'Предыдущий запрос был прерван. Показаны сохраненные операции; остальные не повторялись автоматически.')
                         recovered_status='waiting' if any(isinstance(v,dict) and (v.get('flow_status') or v.get('pending_approval') or v.get('final_status')=='waiting') for _,v in committed) else 'partial'
-                        await self.journal.finish(rid,answer,recovered_status,{'recovered':True,'request_id':rid})
+                        await self.journal.finish(rid,answer,recovered_status,{'recovered':True,'request_id':rid,'technical_request_id':obs.REQUEST_ID.get()})
+                        outcome['status']=recovered_status
                         return answer
                 trace=UsageTrace(); token=trace_context.set(trace); started=time.monotonic()
-                details={'request_id':rid,'agents':[],'route':None,'tool_calls':0}
+                details={'request_id':rid,'technical_request_id':obs.REQUEST_ID.get(),'agents':[],'route':None,'tool_calls':0}
                 outcomes=[]; status='failed'
                 try:
                     async with asyncio.timeout(settings.agent_timeout):
@@ -105,7 +123,6 @@ class Agent:
                     answer=receipt_answer(plans+committed,'Запрос не завершен: '+(str(exc) if isinstance(exc,DomainError) else 'истекло время выполнения.'))
                     status='partial' if committed or plans else 'failed'
                 except Exception:
-                    log.error('agent.failed request_id=%s',rid)
                     committed=await self.journal.receipts(rid)
                     plans=[(n,r) for n,r in outcomes if n=='get_school_plan' and isinstance(r,dict) and 'day' in r]
                     answer=receipt_answer(plans+committed,'Запрос прерван из-за технической ошибки. Остальные действия не подтверждены.')
@@ -115,7 +132,7 @@ class Agent:
                 details.update(models=trace.models, requests=trace.requests, tokens_used=trace.tokens,
                     unknown_usage=trace.unknown_usage, quota_modes=trace.modes, model_usage=trace.by_model, duration_ms=int((time.monotonic()-started)*1000),status=status)
                 await self.journal.finish(rid,answer,status,details)
-                log.info('agent.finished request_id=%s status=%s tools=%s duration_ms=%s',rid,status,details['tool_calls'],details['duration_ms'])
+                outcome['status']=status
                 return answer
         finally:
             self.slots.release()
@@ -234,6 +251,8 @@ class Agent:
 
         async def execute_one(call,block_write=False,small_tutor=False):
             name=call['function']['name']; tool=TOOLS[name]; args=None; forced=None; query=''
+            preparing=False
+            obs.event('tool.selected', tool=name, status='proposed')
             try:
                 raw=json.loads(call['function']['arguments'])
                 if name=='request_clarification':
@@ -257,6 +276,7 @@ class Agent:
                     if not actor or not f or actor.family_id!=family.id or actor.role!=user.role:
                         raise DomainError('Доступ изменился. Повторите вход.','forbidden')
                     svc=Services(s,actor,f,settings.task_recovery_days)
+                    preparing=True
                     pending,validated=await self.flows.prepare(svc,name,args,forced,query,small_tutor=small_tutor)
                     if pending:
                         async def saved(): return pending
@@ -274,10 +294,17 @@ class Agent:
                     if logical_read: result=await perform()
                     else: result=await self.journal.mutate(s,rid,name,args,perform)
                 return name,result
-            except DomainError as exc: return name,{'error':str(exc),'error_status':exc.code}
-            except (ValidationError,ValueError,TypeError): return name,{'error':'Некорректные параметры. Уточните запрос.','error_status':'validation_error'}
+            except DomainError as exc:
+                if not preparing:
+                    obs.TOOLS.labels(name,'rejected').inc(); obs.ERRORS.labels('tool').inc()
+                    obs.event('tool.failed', tool=name,status='preflight')
+                return name,{'error':str(exc),'error_status':exc.code}
+            except (ValidationError,ValueError,TypeError):
+                if not preparing:
+                    obs.TOOLS.labels(name,'rejected').inc(); obs.ERRORS.labels('tool').inc()
+                    obs.event('tool.failed', tool=name,status='preflight')
+                return name,{'error':'Некорректные параметры. Уточните запрос.','error_status':'validation_error'}
             except Exception:
-                log.warning('tool.failed request_id=%s tool=%s',rid,name)
                 if args is not None and name not in READ_ONLY and name!='get_tasks':
                     try:
                         prior=await self.journal.find(rid,name,args)
@@ -324,7 +351,8 @@ class Agent:
                 if TOOLS[n].group not in details['agents']: details['agents'].append(TOOLS[n].group)
                 details.setdefault('steps',[]).append({'agent':TOOLS[n].group,'tool':n,'status':step_status})
                 if step_status=='success' and n not in READ_ONLY and n!='get_tasks': write_version+=1
-                log.info('tool.result request_id=%s tool=%s status=%s',rid,n,step_status)
+                if step_status in ('deferred','partial'):
+                    obs.event('tool.selected', tool=n, status=step_status)
             outcomes.extend((n,r) for n,r in results if not (isinstance(r,dict) and r.get('deferred')))
             failures |= any(result_contract(r).status in ('validation_error','forbidden','not_found','conflict','error') and not (isinstance(r,dict) and r.get('deferred')) for _,r in results)
             failures |= any(n=='get_school_plan' and isinstance(r,dict) and bool(r.get('unavailable')) for n,r in results)

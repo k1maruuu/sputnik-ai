@@ -15,6 +15,7 @@ from app.agent.clarification import PROMPTS, OBJECT_FIELDS, missing_slot, parse_
 from app.agent.operations import stable_id
 from app.agent.budget import simple_tutor_context
 from app.agent.orchestrator import render
+from app import observability as obs
 
 IDLE='IDLE'; CLARIFICATION_REQUIRED='CLARIFICATION_REQUIRED'; CONFIRMATION_REQUIRED='CONFIRMATION_REQUIRED'
 EXECUTING='EXECUTING'; COMPLETED='COMPLETED'; FAILED='FAILED'; CANCELLED='CANCELLED'; EXPIRED='EXPIRED'
@@ -50,6 +51,7 @@ def prompt(row):
 
 
 def pending_result(row):
+    obs.event('agent.clarification_required' if row.status==CLARIFICATION_REQUIRED else 'agent.confirmation_required')
     return {'flow_status':'clarification_required' if row.status==CLARIFICATION_REQUIRED else 'confirmation_required',
             'flow_id':row.id,'message':prompt(row)}
 
@@ -181,6 +183,15 @@ class Flows:
         return stable_id(r.id,r.title,r.recurrence,r.weekdays,r.start_date.isoformat(),r.local_time,r.active,getattr(r,'version',1)),f'Отменить напоминание «{r.title}»?'
 
     async def prepare(self,svc,name,args,forced=None,query='',row=None,confirmed=False,small_tutor=False):
+        try:
+            return await self._prepare(svc,name,args,forced,query,row,confirmed,small_tutor)
+        except Exception:
+            label=name if name in TOOLS else 'unknown'
+            obs.TOOLS.labels(label,'rejected').inc(); obs.ERRORS.labels('tool').inc()
+            obs.event('tool.failed', tool=label,status='preflight')
+            raise
+
+    async def _prepare(self,svc,name,args,forced=None,query='',row=None,confirmed=False,small_tutor=False):
         """Return pending state or validated arguments. Existing state is updated in place."""
         t=TOOLS.get(name); require(t and name not in HUMAN_ONLY and t.group!='control' and svc.u.role in t.roles,'Инструмент недоступен.','forbidden')
         require(isinstance(args,dict) and set(args)<=set(t.schema.model_fields),'Некорректные параметры.','validation_error')
@@ -238,6 +249,7 @@ class Flows:
         return None,args
 
     async def waiting_parent(self,svc,name,args,result,row=None):
+        obs.event('agent.confirmation_required', tool=name)
         cid=result['pending_approval']; c=await svc.s.get(EventChange,cid)
         if row is None:
             existing=await svc.s.scalar(select(DialogFlow).where(DialogFlow.user_id==svc.u.id,DialogFlow.event_change_id==cid).limit(1))

@@ -71,3 +71,6 @@ class Settings(BaseSettings):
     rag_top_k: int = Field(4, ge=1, le=8)
     rag_min_similarity: float = Field(0.35, ge=0, le=1)
     rag_max_attempts: int = Field(3, ge=1, le=5)
+    agent_concurrency: int = Field(3, ge=1, le=3)
+    update_concurrency: int = Field(16, ge=1, le=64)
+    shutdown_timeout: int = Field(30, ge=1, le=90)

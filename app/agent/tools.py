@@ -1,6 +1,8 @@
+import time
 from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
-from app.agent.schemas import Day, Clock, Timestamp, Weekdays
+from app.agent.schemas import Day, Clock, Timestamp, Weekdays, result_contract
+from app import observability as obs
 from typing import Literal, Annotated
 from app.domain.services import DomainError, local_dt
 from app.integrations.weather import weather
@@ -103,9 +105,26 @@ class Registry:
                 for i in range(days): rows.extend(await self.diary_for(svc).schedule(date.fromisoformat(day)+timedelta(days=i)))
         return sorted(rows,key=lambda x:local_dt(x['time'],svc.f.timezone))
     async def execute(self,svc,name,args):
+        label=name if name in TOOLS else 'unknown'
+        started=time.monotonic(); status='failed'
+        obs.event('tool.selected', tool=label)
+        try:
+            result=await self._execute(svc,name,args)
+            status=result_contract(result).status
+            if name=='get_school_plan' and isinstance(result,dict) and result.get('unavailable'): status='partial'
+            return result
+        finally:
+            duration=time.monotonic()-started
+            obs.TOOLS.labels(label,status).inc(); obs.TOOL_DURATION.labels(label).observe(duration)
+            failed=status not in ('success','confirmation_required','clarification_required')
+            if failed: obs.ERRORS.labels('tool').inc()
+            obs.event('tool.failed' if failed else 'tool.executed', tool=label,status=status,duration_ms=int(duration*1000))
+
+    async def _execute(self,svc,name,args):
         t=TOOLS.get(name)
         if not t or name in HUMAN_ONLY or t.group=='control' or svc.u.role not in t.roles: raise DomainError('Инструмент недоступен для вашей роли.')
         parsed=t.schema.model_validate(args).model_dump()
+        obs.event('tool.validated', tool=name)
         if t.method in ('events','diary_schedule','diary','weather','morning_summary') and parsed.get('day') is None: parsed['day']=svc.today.isoformat()
         if t.method in ('school_plan','task_after_school','prepare_lesson'):
             from app.domain import workflows
