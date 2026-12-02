@@ -8,7 +8,7 @@ GROUP_GUIDANCE = {
     'tutor':'Для обучения используй tutor; не решай домашнее задание за ученика.',
 }
 
-LABELS = {'add_shopping_items':'Покупки добавлены','save_diary_lesson':'Урок сохранен','save_diary_homework':'Домашнее задание сохранено','delete_diary_entry':'Запись дневника удалена','get_pending_calendar_changes':'Ожидающие согласования','set_event_reminder':'Напоминание события изменено','edit_reminder':'Напоминание изменено','create_task':'Поручение создано', 'create_calendar_event':'Событие создано',
+LABELS = {'create_task_after_school':'Поручение после уроков создано','set_morning_summary':'Утренняя сводка настроена','prepare_diary_lesson':'Учебная сессия создана','add_shopping_items':'Покупки добавлены','save_diary_lesson':'Урок сохранен','save_diary_homework':'Домашнее задание сохранено','delete_diary_entry':'Запись дневника удалена','get_pending_calendar_changes':'Ожидающие согласования','set_event_reminder':'Напоминание события изменено','edit_reminder':'Напоминание изменено','create_task':'Поручение создано', 'create_calendar_event':'Событие создано',
     'set_reminder':'Напоминание запланировано', 'set_recurring_reminder':'Регулярное напоминание создано',
     'add_to_shopping_list':'Покупка добавлена', 'mark_task_done':'Поручение отмечено',
     'comment_task':'Комментарий сохранен, уведомление в очереди','confirm_task':'Подтверждение поручения', 'change_calendar_event':'Изменение события',
@@ -46,9 +46,12 @@ def render(name, data):
     if name=='approve_calendar_change' and isinstance(data,dict):
         labels={'approved':'согласован','rejected':'отклонен','expired':'истек','stale':'устарел'}
         return f'Запрос №{data.get("id")}: {labels.get(data.get("status"),data.get("status"))}.'
-    if name=='explain_homework_topic' and isinstance(data,dict):
+    if name=='get_school_plan' and isinstance(data,dict):
+        from app.domain.workflows import format_plan
+        return format_plan(data)
+    if name in ('explain_homework_topic','prepare_diary_lesson') and isinstance(data,dict):
         sources='\n'.join(f'{x["title"]}, стр. {x["page"]}' for x in data.get('sources',[]))
-        return f'{data.get("explanation", "")}\n\nСессия №{data.get("session_id")}\nКогда будешь готов: /study_ready {data.get("session_id")}\nДругое объяснение: /study_explain {data.get("session_id")}'+ ('\nИсточники:\n'+sources if sources else '')
+        return f'{data.get("explanation", "")}\n\nСессия №{data.get("session_id")}\nКогда будешь готов: /study_ready {data.get("session_id")}\nДругое объяснение: /study_explain {data.get("session_id")}'+ ('\nИсточники:\n'+sources if sources else '\nМатериалы учебника не найдены; объяснение основано на общих знаниях модели.')
     if name=='get_reports' and isinstance(data,dict):
         from app.bot.views import reports_screen
         return '\n\n'.join(block.render()[0] for block in reports_screen(data))

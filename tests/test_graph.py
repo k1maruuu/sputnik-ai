@@ -178,3 +178,25 @@ async def test_graph_parent_approval_is_waiting_not_success():
     assert status=='waiting' and 'пока не изменено' in answer
     a.flows.waiting_parent.assert_awaited_once()
     assert l.chat.await_count==1
+
+
+async def test_stage7_route_restricts_dependent_write_and_uses_receipt():
+    a,u,f,l,r,d=setup()
+    l.json.return_value={'groups':['family'],'complexity':'complex','needs_tools':True,'scenario':'after_school'}
+    l.chat.return_value=call('create_task_after_school',{'day':'2026-12-03','description':'Убраться','offset_minutes':60})
+    r.execute.return_value={'task_id':42,'time':'2026-12-03T13:45:00+09:00','reminder_minutes':15}
+    answer,status=await a._run_graph(u,f,'Поручи уборку через час после уроков завтра',[],'rid',[],d)
+    assert status=='completed' and '13:45' in answer and '15' in answer
+    assert l.chat.await_count==1 and r.execute.await_count==1
+    names={x['function']['name'] for x in l.chat.await_args.kwargs['tools']}
+    assert names=={'create_task_after_school','request_clarification'}
+
+
+async def test_stage7_partial_plan_blocks_following_write():
+    a,u,f,l,r,d=setup()
+    l.json.return_value={'groups':['family'],'complexity':'complex','needs_tools':True}
+    l.chat.side_effect=[call('get_school_plan',{'day':'2026-12-03'}),call('create_task',{'description':'Тест','day':'2026-12-03','clock':'10:00'},'call2'),Message(content='Всё выполнено')]
+    r.execute.return_value={'day':'2026-12-03','children':[],'family_events':[],'weather':None,'unavailable':['Погода']}
+    answer,status=await a._run_graph(u,f,'Составь план и поручение по результату',[],'rid',[],d)
+    assert status=='partial' and 'План неполный' in answer and 'Всё выполнено' not in answer
+    assert r.execute.await_count==1

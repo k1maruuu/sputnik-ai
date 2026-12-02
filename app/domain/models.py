@@ -138,6 +138,7 @@ class ReminderRule(Base):
     weekdays: Mapped[list] = mapped_column(JSON, default=list)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
+    morning_summary: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text('false'))
     version: Mapped[int] = mapped_column(Integer, default=1, server_default=text('1'))
     once_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

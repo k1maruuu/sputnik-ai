@@ -10,7 +10,7 @@ from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
 from pydantic import ValidationError
 from app.agent.tools import TOOLS, READ_ONLY, HUMAN_ONLY
-from app.agent.router import classify, next_agent
+from app.agent.router import classify, next_agent, SCENARIOS
 from app.agent.orchestrator import choose_model, can_parallel, receipt_answer
 from app.agent.state import Flows
 from app.agent.clarification import missing_slot
@@ -101,13 +101,15 @@ class Agent:
                             answer,status=await self._run_graph(user,family,text,history,rid,outcomes,details)
                 except (TimeoutError, DomainError) as exc:
                     committed=await self.journal.receipts(rid)
-                    answer=receipt_answer(committed,'Запрос не завершен: '+(str(exc) if isinstance(exc,DomainError) else 'истекло время выполнения.'))
-                    status='partial' if committed else 'failed'
+                    plans=[(n,r) for n,r in outcomes if n=='get_school_plan' and isinstance(r,dict) and 'day' in r]
+                    answer=receipt_answer(plans+committed,'Запрос не завершен: '+(str(exc) if isinstance(exc,DomainError) else 'истекло время выполнения.'))
+                    status='partial' if committed or plans else 'failed'
                 except Exception:
                     log.error('agent.failed request_id=%s',rid)
                     committed=await self.journal.receipts(rid)
-                    answer=receipt_answer(committed,'Запрос прерван из-за технической ошибки. Остальные действия не подтверждены.')
-                    status='partial' if committed else 'failed'
+                    plans=[(n,r) for n,r in outcomes if n=='get_school_plan' and isinstance(r,dict) and 'day' in r]
+                    answer=receipt_answer(plans+committed,'Запрос прерван из-за технической ошибки. Остальные действия не подтверждены.')
+                    status='partial' if committed or plans else 'failed'
                 finally:
                     trace_context.reset(token)
                 details.update(models=trace.models, requests=trace.requests, tokens_used=trace.tokens,
@@ -130,12 +132,16 @@ class Agent:
             return 'Квота GigaChat исчерпана. Доступны команды /today, /tasks, /schedule, /shopping, /weather, /reports.', 'failed'
         details['quota_mode']=mode
         initial=[*compact_history(history,history_limit(settings,mode)),{'role':'user','content':text}]
-        seen=set(); deferred={}; failures=False; write_attempted=False; completed=False; last_reason=''; used=0; handoffs=[]; write_version=0; waiting=False; waiting_reason=''
+        seen=set(); deferred={}; failures=False; write_attempted=False; completed=False; last_reason=''; used=0; handoffs=[]; write_version=0; waiting=False; waiting_reason=''; workflow_tool=None
 
         async def route_request(state):
+            nonlocal workflow_tool
             route=await classify(self.llm,initial,user.role)
             groups=route.groups if route else ['family','calendar','tutor']
             model=choose_model(settings,route)
+            if route and route.scenario:
+                workflow_tool=SCENARIOS[route.scenario][1]
+                if user.role not in TOOLS[workflow_tool].roles: workflow_tool=None
             groups=[g for g in groups if any(t.group==g and user.role in t.roles for t in TOOLS.values())]
             details['route']=route.model_dump() if route else {'fallback':True,'groups':groups}
             supervised=bool(route and len(groups)>1 and route.workflow=='dependent')
@@ -162,7 +168,8 @@ class Agent:
 
         def allowed_defs(groups,read_only=False):
             definitions=[t.definition() for t in TOOLS.values() if user.role in t.roles and t.group in groups and t.name not in HUMAN_ONLY
-                    and (not read_only or t.name in READ_ONLY or t.name=='get_tasks')]
+                    and (not read_only or t.name in READ_ONLY or t.name=='get_tasks')
+                    and (workflow_tool is None or t.name==workflow_tool)]
             if definitions:
                 definitions.append(TOOLS['request_clarification'].definition())
             return definitions
@@ -186,6 +193,7 @@ class Agent:
                             if not missing_slot(name,raw): raise
                 except (ValueError,TypeError,ValidationError): raise LLMError('Модель передала некорректные параметры инструмента.',fallback=True)
                 calls.append({'id':c.id,'type':'function','function':{'name':name,'arguments':c.function.arguments}})
+            if workflow_tool and len(calls)>1: raise LLMError('Комплексный сценарий выполняется одним вызовом.',fallback=True)
             if len({c['id'] for c in calls})!=len(calls): raise LLMError('Повторяющиеся ID вызовов.',fallback=True)
             return calls
 
@@ -312,12 +320,14 @@ class Agent:
             used+=len(batch); details['tool_calls']=used
             for n,r in results:
                 step_status='deferred' if isinstance(r,dict) and r.get('deferred') else result_contract(r).status
+                if n=='get_school_plan' and isinstance(r,dict) and r.get('unavailable'): step_status='partial'
                 if TOOLS[n].group not in details['agents']: details['agents'].append(TOOLS[n].group)
                 details.setdefault('steps',[]).append({'agent':TOOLS[n].group,'tool':n,'status':step_status})
                 if step_status=='success' and n not in READ_ONLY and n!='get_tasks': write_version+=1
                 log.info('tool.result request_id=%s tool=%s status=%s',rid,n,step_status)
             outcomes.extend((n,r) for n,r in results if not (isinstance(r,dict) and r.get('deferred')))
             failures |= any(result_contract(r).status in ('validation_error','forbidden','not_found','conflict','error') and not (isinstance(r,dict) and r.get('deferred')) for _,r in results)
+            failures |= any(n=='get_school_plan' and isinstance(r,dict) and bool(r.get('unavailable')) for n,r in results)
             messages=state['messages']+[{'role':'tool','tool_call_id':c['id'],'content':json.dumps(result_contract(r).model_dump(exclude_none=True),ensure_ascii=False,default=str)} for c,(_,r) in zip(batch,results)]
             if any(result_contract(r).status in ('clarification_required','confirmation_required') for _,r in results):
                 waiting=True
@@ -327,6 +337,10 @@ class Agent:
                 return {'messages':messages,'pending':[],'next_node':'end','answer':''}
             # A standalone simple tutoring action already returns a complete lesson/assessment.
             # Render its durable receipt, avoiding another model call that cannot add facts.
+            if (workflow_tool and workflow_tool not in READ_ONLY and batch_names==[workflow_tool]
+                and not failures and not deferred):
+                completed=True
+                return {'messages':messages,'pending':[],'next_node':'end','answer':''}
             if (not state['supervised'] and state['groups']==['tutor'] and
                 details.get('route',{}).get('complexity')=='simple' and len(pending)==len(batch)==1
                 and batch_names[0] in ('explain_homework_topic','evaluate_control_answers')
@@ -358,4 +372,6 @@ class Agent:
             # Only durable tool receipts can assert write success; don't trust free-form claims.
             if not committed: return 'Изменения не подтверждены. Уточните запрос и повторите.', 'failed'
             return receipt_answer(outcomes), 'completed'
+        if workflow_tool=='get_school_plan' and not result['answer']:
+            return receipt_answer(outcomes),'completed'
         return result['answer'],'completed'

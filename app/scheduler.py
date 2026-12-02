@@ -120,6 +120,15 @@ async def tick(sessions,bot,recovery_days=14,max_attempts=5):
                 n.status='failed'; n.terminal_at=now(); continue
             n.attempts+=1; n.last_attempt_at=now()
             try:
+                if rule and rule.morning_summary:
+                    from app.domain.services import Services
+                    from app.domain.workflows import school_plan, format_plan
+                    user=await s.get(User,rule.user_id)
+                    family=await s.get(Family,user.family_id)
+                    svc=Services(s,user,family,recovery_days)
+                    plan=await school_plan(svc,str(svc.today),include_homework=False)
+                    n.text=format_plan(plan)
+                    if len(n.text)>3900: n.text=n.text[:3800]+'\n… Сводка сокращена. Полный план можно запросить в боте.'
                 if n.dedupe_key and n.dedupe_key.startswith('event-change:'):
                     from app.bot.keyboards import approval_keyboard
                     await bot.send_message(n.recipient_id,n.text[:3900],reply_markup=approval_keyboard(int(n.dedupe_key.split(':')[1])))

@@ -415,9 +415,16 @@ class Services:
         require(recurrence in ('daily','weekly','weekdays')); require(recurrence!='weekdays' or (weekdays and all(0<=d<=6 for d in weekdays)))
         r=ReminderRule(user_id=self.u.id,title=title[:400],start_date=start,local_time=clock,recurrence=recurrence,weekdays=weekdays or []); self.s.add(r); await self.s.flush()
         return {'id':r.id,'title':r.title,'recurrence':r.recurrence}
+    async def morning_summary(self,day,clock):
+        start=date.fromisoformat(day); require(start>=self.today,'Дата не может быть в прошлом.')
+        require(len(clock)==5); time.fromisoformat(clock)
+        if start==self.today and local_dt(day+'T'+clock,self.f.timezone)<=now(): start+=timedelta(days=1)
+        r=ReminderRule(user_id=self.u.id,title='Утренняя сводка',start_date=start,local_time=clock,recurrence='daily',weekdays=[],morning_summary=True)
+        self.s.add(r); await self.s.flush()
+        return {'id':r.id,'title':r.title,'day':str(start),'time':clock,'recurrence':'daily'}
     async def reminders(self):
         rows=(await self.s.scalars(select(ReminderRule).where(ReminderRule.user_id==self.u.id,ReminderRule.active.is_(True)).order_by(ReminderRule.id))).all()
-        return [{'id':r.id,'title':r.title,'time':r.local_time,'day':str(r.start_date),'recurrence':r.recurrence,'weekdays':r.weekdays} for r in rows]
+        return [{'id':r.id,'title':r.title,'time':r.local_time,'day':str(r.start_date),'recurrence':r.recurrence,'weekdays':r.weekdays,**({'kind':'morning_summary'} if r.morning_summary else {})} for r in rows]
     async def reminder_target(self,rule_id):
         r=await self.s.get(ReminderRule,rule_id,with_for_update=True)
         require(r and r.user_id==self.u.id and r.active,'Напоминание не найдено.','not_found')
@@ -427,6 +434,7 @@ class Services:
         start=date.fromisoformat(day); require(len(clock)==5,'Время HH:MM.'); due=local_dt(day+'T'+clock,self.f.timezone)
         require(start>=self.today and (recurrence!='once' or due>now()),'Время уже прошло.')
         require(recurrence in ('once','daily','weekly','weekdays') and (recurrence!='weekdays' or (weekdays and all(0<=d<=6 for d in weekdays))))
+        require(not r.morning_summary or recurrence!='once','Утренняя сводка должна повторяться.')
         await cancel_pending(self.s,f'rule:{r.id}:',prefix=True)
         r.title=title[:400]; r.start_date=start; r.local_time=clock; r.recurrence=recurrence; r.weekdays=weekdays or []; r.version+=1
         r.once_at=due if recurrence=='once' else None

@@ -36,6 +36,10 @@ def tool(name,group,description,method,roles=('parent','child'),/,**fields):
     return Tool(name,group,description,create_model(name+'Args',__base__=Args,**fields),method,roles)
 S=(str,Field(min_length=1,max_length=400)); ID=(int,Field(strict=True,gt=0,description='ID из результата разрешенного чтения')); CHILD=(str|None,Field(default=None,min_length=1,max_length=32,description='Публичный ID связанного школьника; не угадывать')); P=('parent',); C=('child',)
 TOOLS={x.name:x for x in [
+ tool('get_school_plan','family','Подготовка к школе: получить расписание, ДЗ, погоду, события и поручения на указанную дату; использовать для единого плана и рекомендаций.','school_plan',day=(Day,...),child_id=CHILD),
+ tool('create_task_after_school','family','Создать разовое поручение через offset_minutes после окончания уроков; сервер вычисляет время. clock только при отсутствии расписания, если родитель явно назвал время поручения. reminder 0 отключает; по умолчанию 15 минут.','task_after_school',P,description=S,day=(Day,...),offset_minutes=(int,Field(strict=True,ge=0,le=1440)),child_id=CHILD,clock=(Clock|None,None),reminder=(int|None,Field(None,strict=True,ge=0,le=10080))),
+ tool('set_morning_summary','calendar','Регулярная динамическая утренняя сводка для себя, каждый день в указанное время, day — дата начала, по умолчанию сегодня или завтра, если время прошло.','morning_summary',day=(Day|None,None),clock=(Clock,...)),
+ tool('prepare_diary_lesson','tutor','Подготовиться к уроку по фактическому ДЗ из дневника на дату и предмет; при нескольких записях сервер уточняет выбор.','prepare_lesson',C,day=(Day,...),subject=(str,Field(min_length=1,max_length=100)),homework_id=(int|None,Field(None,strict=True,gt=0)),count=(int,Field(3,strict=True,ge=2,le=5))),
  tool('get_children','family','Список доступных детей с ID','children',P),
  tool('get_tasks','family','Активные поручения и ID экземпляров','tasks',child_id=CHILD),
  tool('create_task','family','Создать поручение. day YYYY-MM-DD, clock HH:MM; weekdays 0=понедельник. Для повторения используй recurrence.','create_task',P,description=S,day=(Day,...),clock=(Clock,...),child_id=CHILD,recurrence=(Literal['once','daily','weekly','weekdays'],'once'),weekdays=(Weekdays|None,None),reminder=(int,Field(0,strict=True,ge=0,le=10080,description="За сколько минут напомнить; 0 — без напоминания"))),
@@ -101,7 +105,12 @@ class Registry:
         t=TOOLS.get(name)
         if not t or name in HUMAN_ONLY or t.group=='control' or svc.u.role not in t.roles: raise DomainError('Инструмент недоступен для вашей роли.')
         parsed=t.schema.model_validate(args).model_dump()
-        if t.method in ('events','diary_schedule','diary','weather') and parsed.get('day') is None: parsed['day']=svc.today.isoformat()
+        if t.method in ('events','diary_schedule','diary','weather','morning_summary') and parsed.get('day') is None: parsed['day']=svc.today.isoformat()
+        if t.method in ('school_plan','task_after_school','prepare_lesson'):
+            from app.domain import workflows
+            factory=self.diary if callable(self.diary) else None
+            if t.method=='prepare_lesson': return await workflows.prepare_lesson(svc,self.tutor,**parsed,provider_factory=factory)
+            return await getattr(workflows,t.method)(svc,**parsed,provider_factory=factory)
         if t.method=='events':
             if callable(self.diary): return await self.calendar_events(svc,**parsed)
         if t.method in ('diary_schedule','diary'):
@@ -125,6 +134,6 @@ class Registry:
 # Control is handled by the graph, never by a domain service.
 TOOLS['request_clarification']=tool('request_clarification','control','Остановить действие и уточнить отсутствующий или неоднозначный параметр. target — разрешенный инструмент; arguments — только уже известные параметры; field — имя уточняемого поля. Не выдумывай данные.', 'clarify', target=(str,Field(min_length=1,max_length=80)), arguments=(dict,Field(default_factory=dict)), field=(str,Field(min_length=1,max_length=40)), query=(str,Field('',max_length=200)))
 
-READ_ONLY = frozenset({'get_children','get_shopping_list','get_calendar_events',
+READ_ONLY = frozenset({'get_school_plan','get_children','get_shopping_list','get_calendar_events',
     'get_recurring_reminders','get_diary_schedule','get_homework','get_weather',
     'get_reports','get_pending_questions','get_pending_calendar_changes'})

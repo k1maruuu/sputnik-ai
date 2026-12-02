@@ -40,7 +40,7 @@ def prompt(row):
     p=row.payload
     if row.status==CONFIRMATION_REQUIRED:
         return p.get('message','Подтвердите действие.')+'\nОтветьте «да» или «нет».'
-    msg=PROMPTS[p['field']]
+    msg=p.get('question') or PROMPTS[p['field']]
     if p.get('parts'):
         msg='Дата или время сохранены. '+('Укажите время ЧЧ:ММ.' if 'day' in p['parts'] else 'Укажите дату.')
     if p.get('choices'):
@@ -121,6 +121,12 @@ class Flows:
             rows=[{'value':x['id'],'label':f'{x["title"]} · #{x["id"]}'} for x in await svc.shopping()]
         elif field=='rule_id':
             rows=[{'value':x['id'],'label':f'{x["title"]} · {x["time"]} · #{x["id"]}'} for x in await svc.reminders()]
+        elif field=='homework_id':
+            from app.domain.workflows import homework_options
+            diary=getattr(self.registry,'diary',None)
+            factory=diary if callable(diary) else None
+            data=await homework_options(svc,args['day'],args['subject'],factory)
+            rows=[{'value':x['diary_id'],'label':x['task'][:200]} for x in data]
         elif field=='entry_id':
             ids=[await svc.target(args['child_id'])] if args.get('child_id') else await self.child_ids(svc)
             q=select(DiaryEntry).where(DiaryEntry.child_id.in_(ids))
@@ -179,13 +185,28 @@ class Flows:
         t=TOOLS.get(name); require(t and name not in HUMAN_ONLY and t.group!='control' and svc.u.role in t.roles,'Инструмент недоступен.','forbidden')
         require(isinstance(args,dict) and set(args)<=set(t.schema.model_fields),'Некорректные параметры.','validation_error')
         field=forced or missing_slot(name,args)
+        if field=='homework_id':
+            field=missing_slot(name,args) or field
         if forced:
             require(forced in PROMPTS and forced in t.schema.model_fields,'Нельзя уточнить такой параметр.','validation_error')
         # Required child is inferred only when exactly one linked child exists.
-        if not field and svc.u.role=='parent' and args.get('child_id') is None and (name in ('create_task','get_tasks','get_reports','get_diary_schedule','get_homework','save_diary_lesson','save_diary_homework') or name=='create_calendar_event' and args.get('calendar','family')=='school'):
+        if not field and svc.u.role=='parent' and args.get('child_id') is None and (name in ('create_task','create_task_after_school','get_school_plan','get_tasks','get_reports','get_diary_schedule','get_homework','save_diary_lesson','save_diary_homework') or name=='create_calendar_event' and args.get('calendar','family')=='school'):
             children=await svc.children()
             if len(children)!=1: field='child_id'
             else: args={**args,'child_id':children[0]['id']}
+        question=None
+        if not field and name in ('create_task_after_school','prepare_diary_lesson'):
+            from app.domain.workflows import lesson_end, homework_options
+            diary=getattr(self.registry,'diary',None)
+            factory=diary if callable(diary) else None
+            if name=='create_task_after_school':
+                if await lesson_end(svc,args['day'],args.get('child_id'),factory) is None:
+                    if not (row and row.payload.get('field')=='clock' and args.get('clock')):
+                        field='clock'; question='В дневнике нет времени окончания уроков. Во сколько назначить поручение? (ЧЧ:ММ)'
+            elif name=='prepare_diary_lesson':
+                options=await homework_options(svc,args['day'],args['subject'],factory)
+                if len(options)>1 and not (row and row.payload.get('field')=='homework_id' and args.get('homework_id')):
+                    field='homework_id'; query=''
         if field:
             await self.lock_user(svc)
             args=dict(args); previous=args.pop(field,None); parts={}
@@ -194,7 +215,7 @@ class Flows:
                 if parsed is None: parts=partial
             choices,truncated=await self.candidates(svc,name,field,args,query)
             if field in OBJECT_FIELDS and not choices: raise DomainError('Нет доступных объектов для выбора.','not_found')
-            payload={'tool':name,'args':args,'field':field,'choices':choices,'truncated':truncated,'parts':parts,'small_tutor':bool(small_tutor and t.group=='tutor')}
+            payload={'tool':name,'args':args,'field':field,'choices':choices,'truncated':truncated,'parts':parts,'question':question,'small_tutor':bool(small_tutor and t.group=='tutor')}
             if row is None: row=await self.create(svc,CLARIFICATION_REQUIRED,payload,timedelta(hours=self.settings.clarification_hours))
             else: row.status=CLARIFICATION_REQUIRED; row.payload=payload; touch(row)
             return pending_result(row),None
