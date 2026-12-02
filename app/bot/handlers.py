@@ -13,6 +13,7 @@ from app.agent.state import prompt as flow_prompt
 from app.domain.models import User,Family,Task
 from app.domain.services import Accounts,Services,DomainError,require
 from app.integrations.weather import weather
+from app.integrations.diary import seed_demo
 from app.domain.privacy import deletion_scope, erase
 from app.bot.security import SecurityMiddleware
 from app.security import redact_text, model_secrets
@@ -58,7 +59,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     async def execute(m, fn, screen=None, clarify=None):
         try:
             async with sessions.begin() as s:
-                u,f=await account(m,s); result=await fn(Services(s,u,f))
+                u,f=await account(m,s); result=await fn(Services(s,u,f,getattr(settings,'task_recovery_days',14)))
             if screen is not None:
                 await send_screen(m, screen(result))
             elif result is not None:
@@ -167,7 +168,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     @r.message(Command('done'))
     async def done(m:Message):
         if args(m).isdigit(): await execute(m,lambda svc:svc.done(int(args(m))), views.action_screen)
-        elif args(m): await talk(m,'Отметить выполненным поручение: '+args(m))
+        elif args(m): await talk(m,'Выберите поручение.',direct_tool=('mark_task_done',{},args(m)))
         else: await talk(m,"Выберите поручение.",direct_tool=("mark_task_done",{}))
     @r.message(Command('confirm'))
     async def confirm(m:Message):
@@ -184,6 +185,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     @r.message(F.text == views.SCHEDULE)
     async def schedule(m:Message):
         async def get(svc):
+            if hasattr(agent.registry,'calendar_events'): return await agent.registry.calendar_events(svc,svc.today.isoformat(),7)
             events=await svc.events(svc.today.isoformat(),7)
             for i in range(7): events.extend(await (agent.registry.diary_for(svc) if hasattr(agent.registry,'diary_for') else agent.registry.diary).schedule(svc.today+timedelta(days=i)))
             return sorted(events,key=lambda e:e['time'][:16])
@@ -198,9 +200,11 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     async def today(m:Message):
         async def get(svc):
             day = svc.today
-            events = await svc.events(day.isoformat())
-            events.extend(await (agent.registry.diary_for(svc) if hasattr(agent.registry,'diary_for') else agent.registry.diary).schedule(day))
-            events.sort(key=lambda event: event['time'][:16])
+            if hasattr(agent.registry,'calendar_events'): events=await agent.registry.calendar_events(svc,day.isoformat())
+            else:
+                events = await svc.events(day.isoformat())
+                events.extend(await (agent.registry.diary_for(svc) if hasattr(agent.registry,'diary_for') else agent.registry.diary).schedule(day))
+                events.sort(key=lambda event: event['time'][:16])
             try:
                 forecast = await weather(svc.f.city, day.isoformat())
             except Exception:
@@ -228,12 +232,12 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                     result=f'Демосемья создана. Подключите отдельный аккаунт школьника: /join {token} 6. Затем повторите /demo с кодом для заполнения данных.'
                 else:
                     f=await s.get(Family,u.family_id); require(f and f.is_demo and u.role=='parent','Демо доступно только отдельной демосемье. Не смешивайте реальные и демонстрационные данные.')
-                    svc=Services(s,u,f); children=await svc.children()
+                    svc=Services(s,u,f,getattr(settings,'task_recovery_days',14)); children=await svc.children()
                     if not children:
                         result='Сначала подключите демо-школьника через /invite и /join.'
                     else:
-                        cid=children[0]['id']; existing=await s.scalar(select(Task.id).where(Task.family_id==f.id,Task.description=='Демо: помыть посуду'))
-                        if existing: result='Демо уже заполнено.'
+                        cid=children[0]['id']; await seed_demo(svc,cid); existing=await s.scalar(select(Task.id).where(Task.family_id==f.id,Task.description=='Демо: помыть посуду'))
+                        if existing: result='Демо уже заполнено. Дневник доступен в /today и /schedule.'
                         else:
                             await svc.create_task('Демо: помыть посуду',svc.today.isoformat(),'19:00',cid,'daily',reminder=30)
                             await svc.add_item('Молоко'); await svc.add_item('Хлеб')
@@ -307,7 +311,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         await c.answer()
         try:
             async with sessions.begin() as s:
-                u,f=await account(c,s); result=await Services(s,u,f).approve(int(match[1]),match[2]=='yes')
+                u,f=await account(c,s); result=await Services(s,u,f,getattr(settings,'task_recovery_days',14)).approve(int(match[1]),match[2]=='yes')
             await send_screen(c.message,views.action_screen(result))
             try: await c.message.edit_reply_markup(reply_markup=None)
             except Exception: pass

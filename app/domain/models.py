@@ -45,6 +45,7 @@ class Event(Base):
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     cancelled: Mapped[bool] = mapped_column(Boolean, default=False)
     version: Mapped[int] = mapped_column(Integer, default=1)
+    reminder_minutes: Mapped[int] = mapped_column(Integer, default=30, server_default=text('30'))
 class Task(Base):
     __tablename__ = 'tasks'
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -115,6 +116,9 @@ class ReminderRule(Base):
     weekdays: Mapped[list] = mapped_column(JSON, default=list)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
 
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default=text('1'))
+    once_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
 class AgentRequest(Base):
     __tablename__ = 'agent_requests'
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -148,3 +152,15 @@ class DialogFlow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+class DiaryEntry(Base):
+    __tablename__ = 'diary_entries'
+    __table_args__ = (Index('ix_diary_child_day','child_id','day'),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    child_id: Mapped[int] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'))
+    day: Mapped[date] = mapped_column(Date)
+    kind: Mapped[str] = mapped_column(String(10))
+    subject: Mapped[str] = mapped_column(String(100))
+    clock: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    end_clock: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    content: Mapped[str | None] = mapped_column(Text, nullable=True)

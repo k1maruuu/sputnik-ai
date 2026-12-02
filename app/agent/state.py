@@ -7,7 +7,7 @@ from datetime import timedelta
 from sqlalchemy import select, delete, or_, and_
 from pydantic import ValidationError
 from app.domain.models import (DialogFlow, EventChange, Event, User, Task, TaskOccurrence,
-    ShoppingItem, ReminderRule, HomeworkSession, now)
+    ShoppingItem, ReminderRule, HomeworkSession, DiaryEntry, now)
 from app.domain.services import DomainError, require, local_dt, finish_event_change
 from app.agent.tools import TOOLS,HUMAN_ONLY
 from app.security import valid_city
@@ -23,7 +23,7 @@ TERMINAL=(COMPLETED,FAILED,CANCELLED,EXPIRED)
 
 
 def destructive(name,args):
-    return (name in ('cancel_task_series','cancel_recurring_reminder','confirm_task','skip_occurrence','change_recurrence','set_city') or
+    return (name in ('cancel_task_series','cancel_recurring_reminder','confirm_task','skip_occurrence','change_recurrence','set_city','delete_diary_entry') or
             name=='change_calendar_event' and args.get('action')=='cancel' or
             name=='change_shopping_item' and args.get('action')=='delete')
 
@@ -100,8 +100,11 @@ class Flows:
             if field=='oid':
                 allowed=['done','confirmed'] if name=='confirm_task' else ['active']
                 q=select(TaskOccurrence,Task).join(Task).where(Task.family_id==svc.f.id,Task.child_id.in_(ids),
-                    Task.active.is_(True),TaskOccurrence.status.in_(allowed))
-                if name=='mark_task_done': q=q.where(TaskOccurrence.day<=svc.today)
+                    TaskOccurrence.status.in_(allowed))
+                if name!='confirm_task': q=q.where(Task.active.is_(True))
+                if name=='mark_task_done':
+                    await svc.tasks()
+                    q=q.where(TaskOccurrence.day<=svc.today,or_(Task.recurrence=='once',TaskOccurrence.day==svc.today))
                 data=(await svc.s.execute(q.order_by(TaskOccurrence.due_at,TaskOccurrence.id).limit(101))).all()
                 rows=[{'value':o.id,'label':f'{t.description} · {o.day} · #{o.id}'} for o,t in data]
             else:
@@ -118,6 +121,13 @@ class Flows:
             rows=[{'value':x['id'],'label':f'{x["title"]} · #{x["id"]}'} for x in await svc.shopping()]
         elif field=='rule_id':
             rows=[{'value':x['id'],'label':f'{x["title"]} · {x["time"]} · #{x["id"]}'} for x in await svc.reminders()]
+        elif field=='entry_id':
+            ids=[await svc.target(args['child_id'])] if args.get('child_id') else await self.child_ids(svc)
+            q=select(DiaryEntry).where(DiaryEntry.child_id.in_(ids))
+            if name=='save_diary_lesson': q=q.where(DiaryEntry.kind=='lesson')
+            if name=='save_diary_homework': q=q.where(DiaryEntry.kind=='homework')
+            data=(await svc.s.scalars(q.order_by(DiaryEntry.day.desc(),DiaryEntry.id).limit(101))).all()
+            rows=[{'value':e.id,'label':f'{e.subject} · {e.day} · {e.kind} · #{e.id}'} for e in data]
         elif field=='session_id':
             data=(await svc.s.scalars(select(HomeworkSession).where(HomeworkSession.child_id==svc.u.id,HomeworkSession.result.is_(None)).order_by(HomeworkSession.id.desc()).limit(101))).all()
             rows=[{'value':x.id,'label':f'{x.topic} · #{x.id}'} for x in data]
@@ -132,6 +142,14 @@ class Flows:
 
     async def snapshot(self,svc,name,args):
         # Ownership is checked before a confirmation is offered, and again on execution.
+        if name in ('add_to_shopping_list','add_shopping_items'):
+            titles=args.get('titles') or [args['title']]
+            duplicates=await svc.shopping_duplicates(titles)
+            require(duplicates,'Список покупок изменился.','conflict')
+            return stable_id(duplicates,titles),'Уже есть в списке: '+', '.join(x['title'] for x in duplicates)+'. Добавить повторно все запрошенные товары?'
+        if name=='delete_diary_entry':
+            e=await svc.diary_target(args['entry_id'])
+            return stable_id(e.id,e.child_id,str(e.day),e.kind,e.subject,e.clock,e.end_clock,e.content),f'Удалить запись дневника «{e.subject}» ({e.day})?'
         if name=='change_calendar_event':
             e=await svc.calendar_target(args['event_id']); require(e.starts_at>now(),'Время события прошло.','conflict')
             return stable_id(e.id,e.version,e.starts_at.isoformat(),e.cancelled),f'Отменить событие «{e.title}»?'
@@ -150,10 +168,11 @@ class Flows:
             message=f'Отменить всю серию «{t.description}»?' if name=='cancel_task_series' else f'Изменить повторение «{t.description}» на {args["recurrence"]}, дни {args.get("weekdays") or []} (0=понедельник)?'
             return stable_id(t.id,t.description,t.recurrence,t.weekdays,t.start_date.isoformat(),t.local_time,t.active),message
         if name=='change_shopping_item':
+            await svc.lock_shopping()
             x=await svc.s.get(ShoppingItem,args['item_id'],with_for_update=True); require(x and x.family_id==svc.f.id,'Покупка не найдена.','not_found')
             return stable_id(x.id,x.title,x.purchased),f'Удалить «{x.title}» из покупок?'
         r=await svc.s.get(ReminderRule,args['rule_id'],with_for_update=True); require(r and r.user_id==svc.u.id and r.active,'Напоминание не найдено.','not_found')
-        return stable_id(r.id,r.title,r.recurrence,r.weekdays,r.start_date.isoformat(),r.local_time,r.active),f'Отменить напоминание «{r.title}»?'
+        return stable_id(r.id,r.title,r.recurrence,r.weekdays,r.start_date.isoformat(),r.local_time,r.active,getattr(r,'version',1)),f'Отменить напоминание «{r.title}»?'
 
     async def prepare(self,svc,name,args,forced=None,query='',row=None,confirmed=False,small_tutor=False):
         """Return pending state or validated arguments. Existing state is updated in place."""
@@ -163,7 +182,7 @@ class Flows:
         if forced:
             require(forced in PROMPTS and forced in t.schema.model_fields,'Нельзя уточнить такой параметр.','validation_error')
         # Required child is inferred only when exactly one linked child exists.
-        if not field and svc.u.role=='parent' and args.get('child_id') is None and (name in ('create_task','get_tasks','get_reports') or name=='create_calendar_event' and args.get('calendar','family')=='school'):
+        if not field and svc.u.role=='parent' and args.get('child_id') is None and (name in ('create_task','get_tasks','get_reports','get_diary_schedule','get_homework','save_diary_lesson','save_diary_homework') or name=='create_calendar_event' and args.get('calendar','family')=='school'):
             children=await svc.children()
             if len(children)!=1: field='child_id'
             else: args={**args,'child_id':children[0]['id']}
@@ -181,7 +200,11 @@ class Flows:
             return pending_result(row),None
         try: args=t.schema.model_validate(args).model_dump(mode='json')
         except ValidationError as exc: raise DomainError('Некорректные параметры.','validation_error') from exc
-        if destructive(name,args) and not confirmed:
+        duplicate=False
+        if name in ('add_to_shopping_list','add_shopping_items') and not confirmed:
+            await self.lock_user(svc)
+            duplicate=bool(await svc.shopping_duplicates(args.get('titles') or [args['title']]))
+        if (destructive(name,args) or duplicate) and not confirmed:
             await self.lock_user(svc)
             snapshot,message=await self.snapshot(svc,name,args)
             payload={'tool':name,'args':args,'snapshot':snapshot,'message':message}
@@ -295,7 +318,10 @@ class Flows:
                     pending,validated=await self.prepare(svc,name,args,row=active,confirmed=confirmed,small_tutor=p.get('small_tutor',False))
                     if pending: return {**pending,'final_status':'waiting'}
                     token=simple_tutor_context.set(bool(p.get('small_tutor') and TOOLS[name].group=='tutor'))
-                    try: result=await self.registry.execute(svc,name,validated)
+                    try:
+                        if confirmed and name in ('add_to_shopping_list','add_shopping_items'):
+                            result=await getattr(svc,TOOLS[name].method)(**validated,allow_duplicates=True)
+                        else: result=await self.registry.execute(svc,name,validated)
                     finally: simple_tutor_context.reset(token)
                     require(isinstance(result,(dict,list)) and not (isinstance(result,dict) and 'error' in result),'Операция не подтверждена.')
                     if isinstance(result,dict) and result.get('pending_approval'):

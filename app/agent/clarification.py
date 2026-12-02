@@ -6,6 +6,7 @@ from app.agent.tools import TOOLS
 from app.agent.schemas import iso_day, clock, iso_datetime
 
 PROMPTS={'day':'На какую дату? Напишите «сегодня», «завтра» или ГГГГ-ММ-ДД.',
+    'end_clock':'Во сколько заканчивается урок? ЧЧ:ММ.', 'subject':'Какой предмет?', 'content':'Что задали?', 'entry_id':'Выберите запись дневника.', 'titles':'Перечислите товары через запятую.', 'reminder_minutes':'За сколько минут напомнить? 0 — отключить.',
     'clock':'Во сколько? Укажите время в формате ЧЧ:ММ.',
     'starts_at':'На какую дату и время? Например, завтра 15:00.',
     'when':'Когда напомнить? Например, завтра 07:00.',
@@ -21,7 +22,7 @@ PROMPTS={'day':'На какую дату? Напишите «сегодня», �
     'action':'Какое действие выполнить?', 'session_id':'Выберите учебную сессию.',
     'change_id':'Выберите запрос на согласование.', 'accept':'Подтвердить или отклонить?',
     'answers':'Ответьте на контрольные вопросы; укажите ответы по одному на строку.'}
-OBJECT_FIELDS={'child_id','oid','task_id','event_id','item_id','rule_id','session_id','change_id'}
+OBJECT_FIELDS={'child_id','oid','task_id','event_id','item_id','rule_id','session_id','change_id','entry_id'}
 
 
 def missing_slot(name,args):
@@ -68,6 +69,9 @@ def parse_slot(field,text,today,choices=(),parts=None):
         partial=[c for c in choices if low and low in c['label'].casefold()]
         if len(partial)==1: return partial[0]['value'],parts
         return None,parts
+    if field=='end_clock': return clock_value(text),parts
+    if field=='reminder_minutes': return (int(text) if text.isdecimal() and len(text)<=5 and int(text)<=10080 else None),parts
+    if field=='titles': return ([t.strip() for t in text.split(',') if t.strip()] or None),parts
     if field in ('day','clock'):
         m=re.fullmatch(r'(.+?)\s+(?:в\s+)?(\d{1,2}:\d{2})',low)
         if m:

@@ -77,18 +77,19 @@ class Agent:
                             actor=await s.get(User,user.id); f=await s.get(Family,actor.family_id) if actor else None
                             if not actor or not f or actor.family_id!=family.id or actor.role!=user.role:
                                 raise DomainError('Доступ изменился. Повторите вход.','forbidden')
-                            svc=Services(s,actor,f)
+                            svc=Services(s,actor,f,settings.task_recovery_days)
                             if direct_tool:
-                                name,args=direct_tool
+                                name,args=direct_tool[:2]
+                                query=direct_tool[2] if len(direct_tool)>2 else ''
                                 if name not in ('get_tasks','get_reports','mark_task_done'):
                                     raise DomainError('Недоступная команда.','forbidden')
                                 async def direct():
-                                    pending,validated=await self.flows.prepare(svc,name,args)
+                                    pending,validated=await self.flows.prepare(svc,name,args,query=query)
                                     if pending: return {**pending,'final_status':'waiting'}
                                     result=await self.registry.execute(svc,name,validated)
                                     from app.agent.orchestrator import render
                                     return {'message':render(name,result),'final_status':'completed'}
-                                handled=await self.journal.mutate(s,rid,'dialog_action',{'direct':name,'args':args},direct)
+                                handled=await self.journal.mutate(s,rid,'dialog_action',{'direct':name,'args':args,'query':query},direct)
                             else:
                                 handled=await self.flows.intercept(svc,text,rid,action)
                         if handled is not None and not handled.get('route_new'):
@@ -247,7 +248,7 @@ class Agent:
                     actor=await s.get(User,user.id); f=await s.get(Family,actor.family_id) if actor else None
                     if not actor or not f or actor.family_id!=family.id or actor.role!=user.role:
                         raise DomainError('Доступ изменился. Повторите вход.','forbidden')
-                    svc=Services(s,actor,f)
+                    svc=Services(s,actor,f,settings.task_recovery_days)
                     pending,validated=await self.flows.prepare(svc,name,args,forced,query,small_tutor=small_tutor)
                     if pending:
                         async def saved(): return pending

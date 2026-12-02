@@ -19,7 +19,7 @@ ROLE_NAMES = {'parent': 'Родитель', 'child': 'Школьник'}
 CALENDAR_NAMES = {'family': 'Семья', 'school': 'Школа'}
 TASK_STATUSES = {
     'active': 'В работе', 'done': 'Выполнено',
-    'confirmed': 'Подтверждено', 'skipped': 'Пропущено',
+    'confirmed': 'Подтверждено', 'skipped': 'Пропущено', 'missed':'Просрочено', 'cancelled':'Отменено',
 }
 MONTHS = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
           'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря')
@@ -89,9 +89,13 @@ def _events(events, *, by_date=False):
         details = [CALENDAR_NAMES.get(event['calendar'], event['calendar'])]
         if event.get('source'):
             details.append(event['source'])
+        if event.get('child'): details.append(event['child'])
         if 'id' in event:
             details.append(f"№{event['id']}")
-        blocks.append(Text(date_heading, Bold(time.strftime('%H:%M')), '  ', event['title'],
+        if 'diary_id' in event:
+            details.append(f"Дневник №{event['diary_id']}")
+        end=datetime.fromisoformat(event['end_time']).strftime('%H:%M') if event.get('end_time') else None
+        blocks.append(Text(date_heading, Bold(time.strftime('%H:%M')+('–'+end if end else '')), '  ', event['title'],
                            '\n', Italic(' · '.join(details))))
     return blocks
 
@@ -107,6 +111,8 @@ def weather_screen(forecast):
     return [Text(
         Bold(f"{WEATHER} · {forecast['city']}"), '\n', temperature,
         f' · Осадки {rain}%' if rain is not None else '', '\n',
+        f"Ощущается от {forecast['feels_min_c']:+g} °C\n" if forecast.get('feels_min_c') is not None else '',
+        f"Ветер до {forecast['wind_kmh']:g} км/ч\n" if forecast.get('wind_kmh') is not None else '',
         forecast['clothes'].capitalize(), '\n', Italic(forecast['source']),
     )]
 

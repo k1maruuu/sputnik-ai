@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_validator
 from app.agent.schemas import Day, Clock, Timestamp, Weekdays
 from typing import Literal, Annotated
-from app.domain.services import DomainError
+from app.domain.services import DomainError, local_dt
 from app.integrations.weather import weather
 from app.integrations.diary import DisabledDiaryProvider, MockDiaryProvider
 
@@ -42,18 +42,25 @@ TOOLS={x.name:x for x in [
  tool('change_recurrence','family','Изменить правило повторения серии на будущее','change_recurrence',P,task_id=ID,recurrence=(Literal['daily','weekly','weekdays'],...),weekdays=(Weekdays|None,None)),
  tool('cancel_task_series','family','Отменить серию поручений','cancel_task',P,task_id=ID),
  tool('get_shopping_list','family','Семейный список покупок','shopping'),
- tool('add_to_shopping_list','family','Добавить покупку','add_item',title=S),
+ tool('add_to_shopping_list','family','Добавить один товар; совпадения требуют подтверждения','add_item',title=(str,Field(min_length=1,max_length=200))),
+ tool('add_shopping_items','family','Добавить несколько товаров одной операцией; совпадения требуют подтверждения','add_items',titles=(list[Annotated[str,Field(min_length=1,max_length=200)]],Field(min_length=1,max_length=20))),
  tool('change_shopping_item','family','Отметить покупку или удалить по ID','change_item',item_id=ID,action=(Literal['buy','delete'],...)),
- tool('get_calendar_events','calendar','События за дату или 1–7 дней. day YYYY-MM-DD; без даты — сегодня.','events',day=(Day|None,None),days=(int,Field(1,strict=True,ge=1,le=7)),calendar=(Literal['both','school','family'],'both'),child_id=CHILD),
- tool('create_calendar_event','calendar','Создать событие; starts_at ISO 8601 с местным временем','create_event',title=S,starts_at=(Timestamp,...),calendar=(Literal['school','family'],'family'),child_id=CHILD),
+ tool('get_calendar_events','calendar','Объединенные события личного/семейного календаря и уроки дневника за дату или 1–7 дней. day YYYY-MM-DD; без даты — сегодня.','events',day=(Day|None,None),days=(int,Field(1,strict=True,ge=1,le=7)),calendar=(Literal['both','school','family'],'both'),child_id=CHILD),
+ tool('create_calendar_event','calendar','Создать событие; starts_at ISO 8601 с местным временем','create_event',title=S,starts_at=(Timestamp,...),calendar=(Literal['school','family'],'family'),child_id=CHILD,reminder_minutes=(int,Field(30,strict=True,ge=0,le=10080,description='Минут до события; 0 отключает напоминание'))),
  tool('change_calendar_event','calendar','Перенос или отмена по ID. new_time ISO при переносе.','event_change',event_id=ID,action=(Literal['move','cancel'],...),new_time=(Timestamp|None,None)),
+ tool('get_pending_calendar_changes','calendar','Ожидающие согласования собственные запросы и запросы к создателю','pending_event_changes'),
+ tool('set_event_reminder','calendar','Изменить напоминание своего события; 0 отключает','event_reminder',event_id=ID,reminder_minutes=(int,Field(strict=True,ge=0,le=10080))),
  tool('approve_calendar_change','calendar','Подтвердить или отклонить запрос','approve',P,change_id=ID,accept=(bool,...)),
  tool('set_reminder','calendar','Будильник/одноразовое напоминание; when ISO 8601','remind',title=S,when=(Timestamp,...)),
  tool('set_recurring_reminder','calendar','Повторяющееся личное напоминание; day YYYY-MM-DD, clock HH:MM','recurring_reminder',title=S,day=(Day,...),clock=(Clock,...),recurrence=(Literal['daily','weekly','weekdays'],'daily'),weekdays=(Weekdays|None,None)),
- tool('get_recurring_reminders','calendar','Список личных повторяющихся напоминаний','reminders'),
- tool('cancel_recurring_reminder','calendar','Отменить личное повторяющееся напоминание','cancel_reminder',rule_id=ID),
- tool('get_diary_schedule','calendar','Расписание уроков из электронного дневника за day YYYY-MM-DD','diary_schedule',day=(Day|None,None)),
- tool('get_homework','calendar','Дневник за день (если подключен); day YYYY-MM-DD','diary',day=(Day|None,None),subject=(str|None,Field(None,max_length=100))),
+ tool('get_recurring_reminders','calendar','Список всех активных личных напоминаний, разовых и повторяющихся','reminders'),
+ tool('cancel_recurring_reminder','calendar','Отменить личное напоминание любого типа','cancel_reminder',rule_id=ID),
+ tool('edit_reminder','calendar','Изменить личное напоминание, сохрани неизменяемые поля из чтения','edit_reminder',rule_id=ID,title=S,day=(Day,...),clock=(Clock,...),recurrence=(Literal['once','daily','weekly','weekdays'],...),weekdays=(Weekdays|None,None)),
+ tool('get_diary_schedule','calendar','Расписание уроков из дневника на 1–7 дней','diary_schedule',day=(Day|None,None),days=(int,Field(1,strict=True,ge=1,le=7)),child_id=CHILD),
+ tool('get_homework','calendar','Домашние задания из дневника на 1–7 дней, по предмету','diary',day=(Day|None,None),subject=(str|None,Field(None,max_length=100)),days=(int,Field(1,strict=True,ge=1,le=7)),child_id=CHILD),
+ tool('save_diary_lesson','calendar','Создать или изменить урок в дневнике ребенка. Для изменения передай diary_id из чтения как entry_id и все поля','save_lesson',P,day=(Day,...),subject=(str,Field(min_length=1,max_length=100)),clock=(Clock,...),end_clock=(Clock,...),child_id=CHILD,entry_id=(int|None,Field(None,strict=True,gt=0))),
+ tool('save_diary_homework','calendar','Создать или изменить домашнее задание. Для изменения передай diary_id из чтения как entry_id и все поля','save_homework',P,day=(Day,...),subject=(str,Field(min_length=1,max_length=100)),content=(str,Field(min_length=1,max_length=2000)),child_id=CHILD,entry_id=(int|None,Field(None,strict=True,gt=0))),
+ tool('delete_diary_entry','calendar','Удалить запись дневника по diary_id','delete_diary',P,entry_id=ID),
  tool('get_weather','calendar','Прогноз по городу профиля, day YYYY-MM-DD','weather',day=(Day|None,None)),
  tool('set_city','family','Изменить город семейного профиля','city',P,city=S),
  tool('get_reports','family','Отчеты по связанному ребенку','reports',P,child_id=CHILD),
@@ -72,17 +79,35 @@ class Registry:
         if isinstance(self.diary,MockDiaryProvider) and self.settings is not None and not svc.f.is_demo:
             return DisabledDiaryProvider()
         return self.diary
+    async def calendar_events(self,svc,day,days=1,calendar='both',child_id=None):
+        rows=await svc.events(day,days,calendar,child_id)
+        if calendar!='family':
+            from datetime import date,timedelta
+            if callable(self.diary):
+                children=await svc.children() if svc.u.role=='parent' and child_id is None else [{'id':child_id}]
+                for child in children:
+                    provider=await svc.diary_provider(child['id'],self.diary)
+                    for i in range(days):
+                        lessons=await provider.schedule(date.fromisoformat(day)+timedelta(days=i))
+                        rows.extend(dict(x,child=child.get('label')) if child.get('label') else x for x in lessons)
+            else:
+                for i in range(days): rows.extend(await self.diary_for(svc).schedule(date.fromisoformat(day)+timedelta(days=i)))
+        return sorted(rows,key=lambda x:local_dt(x['time'],svc.f.timezone))
     async def execute(self,svc,name,args):
         t=TOOLS.get(name)
         if not t or name in HUMAN_ONLY or t.group=='control' or svc.u.role not in t.roles: raise DomainError('Инструмент недоступен для вашей роли.')
         parsed=t.schema.model_validate(args).model_dump()
         if t.method in ('events','diary_schedule','diary','weather') and parsed.get('day') is None: parsed['day']=svc.today.isoformat()
-        if t.method=='diary_schedule':
-            from datetime import date
-            return await self.diary_for(svc).schedule(date.fromisoformat(parsed['day']))
-        if t.method=='diary':
-            from datetime import date
-            return await self.diary_for(svc).homework(date.fromisoformat(parsed['day']),parsed['subject'])
+        if t.method=='events':
+            if callable(self.diary): return await self.calendar_events(svc,**parsed)
+        if t.method in ('diary_schedule','diary'):
+            if callable(self.diary): return await getattr(svc,t.method)(**parsed,provider_factory=self.diary)
+            from datetime import date,timedelta
+            result=[]; provider=self.diary_for(svc)
+            for i in range(parsed['days']):
+                day=date.fromisoformat(parsed['day'])+timedelta(days=i)
+                result.extend(await (provider.schedule(day) if t.method=='diary_schedule' else provider.homework(day,parsed['subject'])))
+            return result
         if t.method=='weather':
             from datetime import date,timedelta
             day=date.fromisoformat(parsed['day'])
@@ -98,4 +123,4 @@ TOOLS['request_clarification']=tool('request_clarification','control','Оста�
 
 READ_ONLY = frozenset({'get_children','get_shopping_list','get_calendar_events',
     'get_recurring_reminders','get_diary_schedule','get_homework','get_weather',
-    'get_reports','get_pending_questions'})
+    'get_reports','get_pending_questions','get_pending_calendar_changes'})

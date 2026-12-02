@@ -8,7 +8,7 @@ GROUP_GUIDANCE = {
     'tutor':'Для обучения используй tutor; не решай домашнее задание за ученика.',
 }
 
-LABELS = {'create_task':'Поручение создано', 'create_calendar_event':'Событие создано',
+LABELS = {'add_shopping_items':'Покупки добавлены','save_diary_lesson':'Урок сохранен','save_diary_homework':'Домашнее задание сохранено','delete_diary_entry':'Запись дневника удалена','get_pending_calendar_changes':'Ожидающие согласования','set_event_reminder':'Напоминание события изменено','edit_reminder':'Напоминание изменено','create_task':'Поручение создано', 'create_calendar_event':'Событие создано',
     'set_reminder':'Напоминание запланировано', 'set_recurring_reminder':'Регулярное напоминание создано',
     'add_to_shopping_list':'Покупка добавлена', 'mark_task_done':'Поручение отмечено',
     'confirm_task':'Подтверждение поручения', 'change_calendar_event':'Изменение события',
