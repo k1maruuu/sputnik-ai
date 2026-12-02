@@ -47,9 +47,11 @@ def render(name, data):
         labels={'approved':'согласован','rejected':'отклонен','expired':'истек','stale':'устарел'}
         return f'Запрос №{data.get("id")}: {labels.get(data.get("status"),data.get("status"))}.'
     if name=='explain_homework_topic' and isinstance(data,dict):
-        questions='\n'.join(f'{i}. {q}' for i,q in enumerate(data.get('questions',[]),1))
         sources='\n'.join(f'{x["title"]}, стр. {x["page"]}' for x in data.get('sources',[]))
-        return f'{data.get("explanation", "")}\n\nСессия №{data.get("session_id")}\n{questions}'+ ('\nИсточники:\n'+sources if sources else '')
+        return f'{data.get("explanation", "")}\n\nСессия №{data.get("session_id")}\nКогда будешь готов: /study_ready {data.get("session_id")}\nДругое объяснение: /study_explain {data.get("session_id")}'+ ('\nИсточники:\n'+sources if sources else '')
+    if name=='get_pending_questions' and isinstance(data,dict):
+        rows=data.get('sessions',[])
+        return 'Учебные сессии:\n'+'\n'.join(f"№{x['session_id']} · {x['topic']} · {x['answered']}/{x['total']} · /study_resume {x['session_id']}" for x in rows) if rows else 'Нет незавершённых занятий. /homework тема'
     if name=='evaluate_control_answers' and isinstance(data,dict):
         return f'Результат: {data.get("score")}/{data.get("max_score")}\n{data.get("feedback", "")}'
     if isinstance(data,dict):

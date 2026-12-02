@@ -64,13 +64,13 @@ TOOLS={x.name:x for x in [
  tool('get_weather','calendar','Прогноз по городу профиля, day YYYY-MM-DD','weather',day=(Day|None,None)),
  tool('set_city','family','Изменить город семейного профиля','city',P,city=S),
  tool('get_reports','family','Отчеты по связанному ребенку','reports',P,child_id=CHILD),
- tool('explain_homework_topic','tutor','Объяснить тему, сразу создать 2–5 контрольных вопросов','lesson',C,topic=S,subject=(str,Field('',max_length=100)),count=(int,Field(3,strict=True,ge=2,le=5))),
- tool('get_pending_questions','tutor','Получить последнюю незавершенную учебную сессию','pending',C),
- tool('evaluate_control_answers','tutor','Проверить ответы по session_id. Передай фактические ответы ученика; все вопросы должны быть отвечены.','evaluate',C,session_id=ID,answers=(list[Annotated[str,Field(min_length=1,max_length=2000)]],Field(min_length=2,max_length=5))),
+ tool('explain_homework_topic','tutor','Объяснить тему и создать учебную сессию; вопросы выдаются после явной готовности ученика','lesson',C,topic=S,subject=(str,Field('',max_length=100)),count=(int,Field(3,strict=True,ge=2,le=5))),
+ tool('get_pending_questions','tutor','Получить список своих незавершенных учебных сессий; продолжение через /study_resume ID','pending',C),
+ tool('evaluate_control_answers','tutor','Проверить только сохраненные ответы по session_id. Доступно после ответов на все вопросы.','evaluate',C,session_id=ID),
 ]}
 
-# Calendar approvals must come from a Telegram command/button, never an LLM.
-HUMAN_ONLY = frozenset({'approve_calendar_change'})
+# Approvals and grading entry points are human-triggered, never autonomous LLM actions.
+HUMAN_ONLY = frozenset({'approve_calendar_change','evaluate_control_answers'})
 
 class Registry:
     def __init__(self,diary,tutor,settings=None): self.diary=diary; self.tutor=tutor; self.settings=settings

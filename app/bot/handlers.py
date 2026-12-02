@@ -1,10 +1,10 @@
-import asyncio, io, json, secrets, hashlib
+import asyncio, io, json, secrets, hashlib, re
 from datetime import datetime,timedelta
 from zoneinfo import ZoneInfo
 from aiogram import Router, F
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, BufferedInputFile, CallbackQuery
+from aiogram.types import Message, BufferedInputFile, CallbackQuery, ForceReply
 from aiogram.utils.formatting import Bold, Code, Text, as_list
 from sqlalchemy import select
 from app.bot import views
@@ -13,6 +13,7 @@ from app.agent.state import prompt as flow_prompt
 from app.domain.models import User,Family,Task
 from app.domain.services import Accounts,Services,DomainError,require
 from app.integrations.weather import weather
+from app.integrations.llm import UsageTrace, trace_context
 from app.integrations.diary import seed_demo
 from app.domain.privacy import deletion_scope, erase
 from app.bot.security import SecurityMiddleware
@@ -317,10 +318,70 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             except Exception: pass
         except DomainError as e: await c.message.answer(str(e))
         except Exception: await c.message.answer('Не удалось проверить согласование. Повторите позже.')
+    async def study_action(m,action,session_id=None,number=None,response=None):
+        tutor=agent.registry.tutor
+        token=trace_context.set(UsageTrace())
+        try:
+            async with sessions.begin() as s:
+                u,f=await account(m,s); svc=Services(s,u,f)
+                if action=='list':
+                    result=await tutor.pending(svc)
+                elif action=='answer':
+                    result=await tutor.submit(svc,session_id,number,response)
+                else:
+                    result=await getattr(tutor,action)(svc,session_id)
+            if action=='list':
+                rows=result['sessions']
+                await answer(m,'Учебные сессии:\n'+'\n'.join(f"№{x['session_id']} · {x['topic']} · {x['answered']}/{x['total']} · /study_resume {x['session_id']}" for x in rows) if rows else 'Нет незавершённых занятий. /homework тема')
+                return
+            if result['status']=='EVALUATING':
+                # Commit the final answer before the fallible external model call.
+                try:
+                    async with sessions.begin() as s:
+                        u,f=await account(m,s); grade=await tutor.evaluate(Services(s,u,f),session_id)
+                    result={'status':'COMPLETED','result':grade,'session_id':session_id}
+                except Exception:
+                    await m.answer(f'Все ответы сохранены. Проверка временно недоступна. /study_resume {session_id} — повторить проверку.'); return
+            status=result['status']; sid=result['session_id']
+            if status=='QUESTIONING':
+                await m.answer(f"Учёба #{sid} · вопрос {result['number']}/{result['total']}\n{result['question']}\n\nОтветь на это сообщение или /study_answer {sid} {result['number']} твой ответ.",reply_markup=ForceReply())
+            elif status=='EXPLAINING':
+                sources='\n'.join(f"{x['title']}, стр. {x['page']}" for x in result.get('sources',[]))
+                await answer(m,(result.get('explanation') or 'Старое объяснение не сохранено.')+('\nИсточники:\n'+sources if sources else '')+f'\n\nГотов? /study_ready {sid}\nДругое объяснение: /study_explain {sid}\nОтмена: /study_cancel {sid}')
+            elif status=='COMPLETED':
+                grade=result['result']; percent=grade.get('percent',round(100*grade['score']/grade['max_score']))
+                await answer(m,f"Результат: {grade['score']}/{grade['max_score']} ({percent}%)\nПо вопросам: {', '.join(map(str,grade.get('points',[])))}\n{grade.get('feedback','')}\n{grade.get('recommendations','')}\nПовторить тему: /homework тема")
+            elif status=='CANCELLED': await m.answer(f'Учебная сессия №{sid} отменена. /homework тема')
+            else: await m.answer(f'Сессия ещё не подготовлена. /study_resume {sid}')
+        except DomainError as e: await m.answer(str(e))
+        except Exception: await m.answer('Учебный сервис временно недоступен. /study — проверить сохранённые занятия.')
+        finally: trace_context.reset(token)
+
+    @r.message(Command('study','study_ready','study_resume','study_explain','study_cancel','study_answer'))
+    async def study_command(m:Message):
+        command=(m.text or '').split()[0].split('@')[0]
+        if command=='/study': await study_action(m,'list'); return
+        parts=args(m).split(maxsplit=2)
+        try:
+            sid=int(parts[0]); require(sid>0)
+            if command=='/study_answer':
+                require(len(parts)==3); await study_action(m,'answer',sid,int(parts[1]),parts[2]); return
+            require(len(parts)==1)
+        except (ValueError,IndexError,DomainError):
+            await m.answer('Формат: /study_answer ID НОМЕР ОТВЕТ или /study_resume ID.'); return
+        await study_action(m,{'/study_ready':'ready','/study_resume':'resume','/study_explain':'reexplain','/study_cancel':'cancel'}[command],sid)
+
+    async def study_reply(m,text):
+        quoted=m.reply_to_message
+        if not quoted or not quoted.from_user or quoted.from_user.id!=m.bot.id: return False
+        match=re.match(r'^Учёба #(\d+) · вопрос (\d+)/\d+\n',quoted.text or '')
+        if not match: return False
+        await study_action(m,'answer',int(match[1]),int(match[2]),text); return True
+
     @r.message(Command('homework'))
     @r.message(F.text == views.HOMEWORK)
     async def homework(m:Message):
-        if args(m): await talk(m,'Помоги разобраться в теме: '+args(m))
+        if args(m): await talk(m,'Помоги разобраться в теме: '+args(m),direct_tool=('explain_homework_topic',{'topic':args(m)}))
         else: await m.answer(**views.HOMEWORK_SCREEN.as_kwargs())
     @r.message(F.voice)
     async def voice(m:Message):
@@ -328,7 +389,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             async with sessions() as s: await account(m,s)
             require(m.voice.duration<=120 and m.voice.file_size is not None and m.voice.file_size<=settings.max_voice_bytes,'Голосовое сообщение слишком большое.')
             data=io.BytesIO(); await m.bot.download(m.voice,destination=data); require(len(data.getvalue())<=settings.max_voice_bytes); text=await llm.transcribe(data.getvalue())
-            await talk(m,text)
+            if not await study_reply(m,text): await talk(m,text)
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось распознать голосовое сообщение.')
     @r.message(F.document)
@@ -346,5 +407,5 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     @r.message(F.text)
     async def text_message(m:Message):
         if m.text.startswith('/'): await m.answer('Неизвестная команда. /help')
-        else: await talk(m,m.text)
+        elif not await study_reply(m,m.text): await talk(m,m.text)
     return r

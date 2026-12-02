@@ -129,7 +129,7 @@ class Flows:
             data=(await svc.s.scalars(q.order_by(DiaryEntry.day.desc(),DiaryEntry.id).limit(101))).all()
             rows=[{'value':e.id,'label':f'{e.subject} · {e.day} · {e.kind} · #{e.id}'} for e in data]
         elif field=='session_id':
-            data=(await svc.s.scalars(select(HomeworkSession).where(HomeworkSession.child_id==svc.u.id,HomeworkSession.result.is_(None)).order_by(HomeworkSession.id.desc()).limit(101))).all()
+            data=(await svc.s.scalars(select(HomeworkSession).where(HomeworkSession.child_id==svc.u.id,HomeworkSession.status.in_(('CREATED','EXPLAINING','QUESTIONING','EVALUATING'))).order_by(HomeworkSession.id.desc()).limit(101))).all()
             rows=[{'value':x.id,'label':f'{x.topic} · #{x.id}'} for x in data]
         elif field=='change_id':
             data=(await svc.s.execute(select(EventChange,Event).join(Event).where(Event.family_id==svc.f.id,Event.creator_id==svc.u.id,EventChange.status=='pending',EventChange.expires_at>now()).order_by(EventChange.id).limit(101))).all()

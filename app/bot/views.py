@@ -57,7 +57,7 @@ JOIN_HELP = Text(
 HELP_SCREEN = Text(
     Bold('❔ Как пользоваться Зайчиком'), '\nНапишите вопрос или отправьте голосовое сообщение.',
     '\n\n', Bold('Быстрый доступ'), '\n/today — сегодня · /schedule — неделя\n',
-    '/tasks — поручения · /shopping — покупки\n/homework тема — помощь с уроками\n/weather — прогноз',
+    '/tasks — поручения · /shopping — покупки\n/homework тема — помощь с уроками\n/study — учебные сессии\n/weather — прогноз',
     '\n\n', Bold('Семья и поручения'), '\n/register_parent — создать семью\n',
     '/join КОД КЛАСС — войти по приглашению\n/done ID — отметить выполнение',
     '\n\n', Bold('Родителю'), '\n/invite — пригласить школьника\n/invite_parent — пригласить родителя\n',
@@ -68,7 +68,7 @@ HELP_SCREEN = Text(
 )
 HOMEWORK_SCREEN = Text(
     Bold('📚 Помощь с уроками'), '\n\nНапиши тему, которую хочешь разобрать.',
-    '\nНапример: «Объясни обыкновенные дроби».\n\n', Code('/homework обыкновенные дроби'),
+    '\nНапример: «Объясни обыкновенные дроби».\n\n', Code('/homework обыкновенные дроби'), '\n/study — список занятий и продолжение.\n/study_ready ID — начать проверку; /study_cancel ID — отменить.',
 )
 
 
@@ -186,12 +186,19 @@ def reports_screen(report):
     if not report['homework']:
         blocks.append(Text('Пока нет завершённых занятий.'))
     for session in report['homework']:
-        day = datetime.fromisoformat(session['date']).strftime('%d.%m.%Y')
+        day = datetime.fromisoformat(session['date']).strftime('%d.%m.%Y %H:%M')
+        if not session.get('completion_time_known',True): day+=' (начало; время завершения неизвестно)'
         result = session['result']
         score = f" · Баллы {result['score']}/{result['max_score']}" if 'score' in result and 'max_score' in result else ''
         points = ', '.join(map(str, result.get('points', [])))
         blocks.append(Text(
             Bold(session['topic'] or 'Учебная сессия'), '\n', Italic(f"№{session['id']} · {day}{score}"),
+            f'\nПредмет: {session.get("subject") or "не указан"}',
+            f'\nИтог: {result["percent"]}%' if 'percent' in result else '',
             f'\nПо вопросам: {points}' if points else '', '\n' + result['feedback'] if result.get('feedback') else '',
+            '\nРекомендации: '+result['recommendations'] if result.get('recommendations') else '',
         ))
+        for i,(q,a) in enumerate(zip(session.get('questions',[]),session.get('answers',[]))):
+            point=result.get('points',[])
+            blocks.append(Text(Bold(f'{i+1}. '+q['question']), '\nОтвет: '+a, '\nБаллы: '+str(point[i] if i<len(point) else '—')+'/2'))
     return blocks
