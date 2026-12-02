@@ -61,3 +61,4 @@ class Settings(BaseSettings):
     max_input_chars: int = Field(4000, ge=500, le=8000)
     max_voice_bytes: int = Field(5 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024)
     deletion_confirmation_seconds: int = Field(300, ge=60, le=900)
+    task_recovery_days: int = Field(14, ge=1, le=90)
