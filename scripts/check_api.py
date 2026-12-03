@@ -18,9 +18,9 @@ async def round_trip(llm,model):
     calls=first.tool_calls or []
     if len(calls)!=1 or calls[0].function.name!='get_demo_value' or json.loads(calls[0].function.arguments)!={}: raise ValueError('tool selection')
     messages.append({'role':'assistant','content':first.content or '', 'tool_calls':[c.model_dump() for c in calls]})
-    messages.append({'role':'tool','tool_call_id':calls[0].id,'content':'{"value":"ZAYCHIK_4827"}'})
+    messages.append({'role':'tool','tool_call_id':calls[0].id,'content':'{"value":"SPUTNIK_4827"}'})
     second=await llm.chat(messages,model=model,tools=[TOOL],max_tokens=128)
-    if second.tool_calls or 'ZAYCHIK_4827' not in (second.content or ''): raise ValueError('tool result round-trip')
+    if second.tool_calls or 'SPUTNIK_4827' not in (second.content or ''): raise ValueError('tool result round-trip')
 
 async def domain_probe(llm, model, name, request, expected, result):
     """Use actual project tool schema, but return synthetic data; never execute a write."""
@@ -123,7 +123,7 @@ async def main(audio=False, quota_only=False, large=False, compare=False, stage2
             ('create_task','Создай разовое поручение Собрать портфель ребенку demo-child на 2030-01-02 в 17:00.',{'day':'2030-01-02','clock':'17:00','child_id':'demo-child','description':'Собрать портфель','recurrence':'once'}),
         ]
         for i,(name,request,expected) in enumerate(cases):
-            ok=await check(s.router_model+' '+name,lambda n=name,r=request,e=expected,i=i:domain_probe(llm,s.router_model,n,r,e,{'probe_marker':f'ZAYCHIK_DOMAIN_{i}','synthetic':True}))
+            ok=await check(s.router_model+' '+name,lambda n=name,r=request,e=expected,i=i:domain_probe(llm,s.router_model,n,r,e,{'probe_marker':f'SPUTNIK_DOMAIN_{i}','synthetic':True}))
             router_ok=router_ok and ok
         ok=await check(s.router_model+' stage2 clarification',lambda:clarification_probe(llm,s.router_model)); router_ok=router_ok and ok
         model_list=[s.router_model,s.agent_model]

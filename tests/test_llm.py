@@ -66,8 +66,8 @@ async def test_full_tool_roundtrip_and_quota_cache():
         data=json.loads(req.content); requests.append(data)
         if len(requests)==1:
             return httpx.Response(200,json=completion({'content':None,'tool_calls':[{'id':'call-1','type':'function','function':{'name':'get_demo_value','arguments':'{}'}}]}))
-        assert data['messages'][-1]=={'role':'tool','tool_call_id':'call-1','content':'{"value":"ZAYCHIK_4827"}'}
-        return httpx.Response(200,json=completion({'content':'ZAYCHIK_4827'}))
+        assert data['messages'][-1]=={'role':'tool','tool_call_id':'call-1','content':'{"value":"SPUTNIK_4827"}'}
+        return httpx.Response(200,json=completion({'content':'SPUTNIK_4827'}))
     llm=LLM(settings(),transport=httpx.MockTransport(respond))
     try:
         await round_trip(llm,llm.settings.router_model)
@@ -139,7 +139,11 @@ async def test_stage9_ogg_to_gigaasr_and_speech_with_mock_transport(monkeypatch)
         with pytest.raises(DomainError): await llm.transcribe(ogg)
         with pytest.raises(DomainError): await llm.transcribe(b'')
         assert request.await_count==2
-        assert await llm.speech('Тест')==out.getvalue()
+        with pytest.raises(DomainError, match='Нет текста'):
+            await llm.speech('\u200b\u202e\ufe0f')
+        assert request.await_count==2
+        assert await llm.speech('Те\u200bст!\ufe0f\nЕщё\u202e текст.')==out.getvalue()
         assert request.await_args.kwargs['json']['model']==llm.settings.tts_model
+        assert request.await_args.kwargs['json']['input']=='Тест!\nЕщё текст.'
         with pytest.raises(DomainError): await llm.speech('Тест')
     finally: await llm.client.aclose()

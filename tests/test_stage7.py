@@ -105,7 +105,7 @@ async def test_preparation_joins_sources_and_filters_tasks(family,monkeypatch):
     assert {x['description'] for x in item['tasks']}=={'На завтра','Ежедневное','Просроченное','Старая серия'}
     assert next(x for x in item['tasks'] if x['description']=='Старая серия')['due'].startswith(day)
     text=format_plan(plan)
-    assert all(x in text for x in ('Семейное событие','Шапка и варежки','Подготовь учебные материалы','просрочено'))
+    assert all(x in text for x in ('Семейное событие','Шапка и варежки','К урокам пригодятся материалы','просрочено'))
     assert len(db.scalars(select(TaskOccurrence)).all())==before  # read only, no materialization
     with pytest.raises(DomainError): await registry.execute(c,'get_school_plan',{'day':day,'child_id':outsider.u.public_id})
     monkeypatch.setattr('app.domain.workflows.weather',AsyncMock(side_effect=DomainError('weather unavailable')))

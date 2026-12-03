@@ -148,3 +148,37 @@ async def test_per_model_usage_and_output_clamp():
         assert trace.by_model[llm.settings.router_model]=={'requests':1,'tokens':10,'unknown_usage':0}
         assert trace.by_model[llm.settings.agent_model]=={'requests':1,'tokens':10,'unknown_usage':0}
     finally: trace_context.reset(token); await llm.client.aclose()
+
+
+async def test_usage_split_is_kept_only_when_provider_reports_both_parts():
+    def respond(request):
+        if request.url.path.endswith('/usage'):
+            return httpx.Response(200, json={'remainingTokens': 50000, 'remaining': 100})
+        return httpx.Response(200, json={
+            'choices': [{'message': {'content': 'ok'}}],
+            'usage': {'total_tokens': 10, 'prompt_tokens': 7, 'completion_tokens': 3},
+        })
+
+    llm = LLM(settings(), transport=httpx.MockTransport(respond))
+    trace = UsageTrace()
+    token = trace_context.set(trace)
+    try:
+        await llm.chat([])
+        assert trace.by_model[llm.settings.agent_model] == {
+            'requests': 1, 'tokens': 10, 'unknown_usage': 0,
+            'prompt_tokens': 7, 'completion_tokens': 3, 'split_calls': 1,
+        }
+    finally:
+        trace_context.reset(token)
+        await llm.client.aclose()
+
+
+def test_tool_schemas_omit_display_titles_but_keep_title_arguments():
+    from app.agent.tools import TOOLS
+
+    tool = TOOLS['create_calendar_event']
+    schema = tool.definition()['function']['parameters']
+    original = tool.schema.model_json_schema()
+    assert 'title' not in schema and 'title' not in schema['properties']['title']
+    assert schema['required'] == original['required']
+    assert schema['properties']['title']['type'] == 'string'

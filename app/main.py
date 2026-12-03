@@ -88,6 +88,10 @@ async def main():
             pass  # Docker uses Linux; Ctrl-C cancels asyncio.run on Windows.
     try:
         await asyncio.wait_for(bot.delete_webhook(drop_pending_updates=False), 15)
+        try:
+            await asyncio.wait_for(bot.delete_my_commands(),5)
+        except Exception:
+            obs.event('service.menu_update_failed')
         if stop.is_set(): return
         scheduler.start()
         api_task = asyncio.create_task(server.serve())

@@ -4,6 +4,7 @@ import io
 import wave
 import json
 import time
+import unicodedata
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import httpx
@@ -149,7 +150,13 @@ class LLM:
                             reported_tokens = tokens
                             obs.quota_snapshot(self.quota, self.quota_fresh)
                             if trace: trace.tokens += tokens
-                            if model_stats is not None: model_stats['tokens'] += tokens
+                            if model_stats is not None:
+                                model_stats['tokens'] += tokens
+                                prompt_tokens, completion_tokens = usage.get('prompt_tokens'), usage.get('completion_tokens')
+                                if all(type(value) is int and value >= 0 for value in (prompt_tokens, completion_tokens)):
+                                    model_stats['prompt_tokens'] = model_stats.get('prompt_tokens', 0) + prompt_tokens
+                                    model_stats['completion_tokens'] = model_stats.get('completion_tokens', 0) + completion_tokens
+                                    model_stats['split_calls'] = model_stats.get('split_calls', 0) + 1
                         else:
                             self.quota_at = float('-inf')
                             obs.quota_snapshot(self.quota, False)
@@ -264,7 +271,19 @@ class LLM:
         return result['text'].strip()
 
     async def speech(self,text):
-        data=await self._request('POST','audio/speech',json={'model':self.settings.tts_model,'input':redact_text(text[:2000],model_secrets(self.settings)),'voice':self.settings.tts_voice,'response_format':'wav'},timeout=self.settings.audio_timeout,binary=True)
+        text = ''.join(
+            char for char in text
+            if char in '\n\t' or (
+                unicodedata.category(char) not in ('Cc', 'Cf')
+                and char != '\u034f'
+                and not '\ufe00' <= char <= '\ufe0f'
+                and not '\U000e0100' <= char <= '\U000e01ef'
+            )
+        )
+        spoken = redact_text(text, model_secrets(self.settings))[:2000].strip()
+        if not spoken:
+            raise DomainError('Нет текста для озвучивания.')
+        data=await self._request('POST','audio/speech',json={'model':self.settings.tts_model,'input':spoken,'voice':self.settings.tts_voice,'response_format':'wav'},timeout=self.settings.audio_timeout,binary=True)
         if not data.startswith(b'RIFF') or data[8:12]!=b'WAVE':
             protocol_failure(self.settings.tts_model, 'audio/speech')
             raise DomainError('Некорректный ответ синтеза речи.')

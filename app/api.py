@@ -5,7 +5,7 @@ from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 from starlette.responses import Response
 
 def create_api(sessions,redis,drain=None):
-    app=FastAPI(title='Zaychik',version='1.0.0',docs_url=None,redoc_url=None,openapi_url=None)
+    app=FastAPI(title='Спутник',version='1.0.0',docs_url=None,redoc_url=None,openapi_url=None)
     @app.get('/metrics')
     async def metrics():
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)

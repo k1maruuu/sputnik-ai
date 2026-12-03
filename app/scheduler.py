@@ -142,7 +142,10 @@ async def tick(sessions,bot,recovery_days=14,max_attempts=5):
                     if len(n.text)>3900: n.text=n.text[:3800]+'\n… Сводка сокращена. Полный план можно запросить в боте.'
                 if n.dedupe_key and n.dedupe_key.startswith('event-change:'):
                     from app.bot.keyboards import approval_keyboard
-                    await bot.send_message(n.recipient_id,n.text[:3900],reply_markup=approval_keyboard(int(n.dedupe_key.split(':')[1])))
+                    change_id=int(n.dedupe_key.split(':')[1])
+                    message=n.text.replace(f'/approve {change_id} или /reject {change_id}',
+                        f'Напишите «Согласуй запрос №{change_id}» или «Отклони запрос №{change_id}».')
+                    await bot.send_message(n.recipient_id,message[:3900],reply_markup=approval_keyboard(change_id))
                 elif n.dedupe_key and n.dedupe_key.startswith('done:'):
                     from app.bot.keyboards import task_review_keyboard
                     parts=n.dedupe_key.split(':')

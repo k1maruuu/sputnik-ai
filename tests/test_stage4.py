@@ -174,7 +174,7 @@ async def test_weather_api_success_and_failure(monkeypatch):
     result=await weather('Якутск','2026-12-03')
     assert result['wind_kmh']==40 and result['feels_min_c']==-35 and 'latitude' not in result
     monkeypatch.setattr('app.integrations.weather.httpx.AsyncClient',lambda **kw:client(transport=httpx.MockTransport(lambda r:httpx.Response(503)),**kw))
-    with pytest.raises(DomainError,match='временно недоступен'): await weather('Якутск','2026-12-03')
+    with pytest.raises(DomainError,match='Погодная станция пока не отвечает'): await weather('Якутск','2026-12-03')
 
 
 async def test_delivery_retry_then_no_duplicate_on_next_tick(monkeypatch):

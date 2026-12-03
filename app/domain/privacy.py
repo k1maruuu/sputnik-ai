@@ -16,7 +16,7 @@ async def deletion_scope(s, uid, mode):
         require(actor.role=='parent')
         require(not any(u.role=='parent' for u in others),'Сначала другие родители должны самостоятельно выйти из семьи.')
     elif actor.role=='parent' and others:
-        require(any(u.role=='parent' for u in others),'Последний родитель может удалить семью командой /delete_family.')
+        require(any(u.role=='parent' for u in others),'Если вы последний родитель, можно написать «Удали семью».')
     whole=mode=='family' or not others
     return f.id, [u.id for u in members], [u.id for u in members] if whole else [uid], whole
 

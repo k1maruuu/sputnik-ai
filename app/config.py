@@ -5,6 +5,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
     bot_token: SecretStr = SecretStr('')
     team_key: SecretStr = SecretStr('')
+    admin_password: SecretStr = SecretStr('')
     api_base_url: str = 'https://contest.ctai.dev/v1'
     agent_model: str = 'GigaChat/GigaChat-4-37B-A3'
     # Legacy TUTOR_MODEL is the large, optional escalation model.

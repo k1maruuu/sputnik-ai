@@ -6,6 +6,7 @@ from urllib.parse import urlsplit, unquote
 
 # Best-effort DLP: preserve dates, times and opaque application IDs. Never log matches.
 _PATTERNS = [
+    r'\[\[invite:[0-9a-f]{32}\]\]',
     r'(?i)\b(?:rk_|sk-)[A-Za-z0-9_-]{12,}',
     r'\b\d{7,12}:[A-Za-z0-9_-]{25,}\b',
     r'(?i)/(?:join|demo|delete_confirm)\s+[^\s,;]+',
@@ -47,7 +48,7 @@ def redact_data(value, secrets=()):
     if isinstance(value, list):
         return [redact_data(v, secrets) for v in value]
     if isinstance(value, dict):
-        sensitive = {'telegram_id','user_id','recipient_id','password','token','api_key','address','latitude','longitude','coordinates','email','phone'}
+        sensitive = {'telegram_id','user_id','recipient_id','password','token','delivery_ticket','api_key','address','latitude','longitude','coordinates','email','phone'}
         return {k: '[скрыто]' if k.lower() in sensitive else redact_data(v, secrets) for k,v in value.items()}
     return value
 

@@ -37,4 +37,4 @@ async def weather(city,day):
             return {'city':loc['name'],'date':day,'min_c':low,'max_c':high,'feels_min_c':feels,'feels_max_c':feels_high,
                 'wind_kmh':wind,'precipitation_probability':rain,'clothes':recommendations(low,feels,rain,wind),'source':'Open-Meteo'}
     except (httpx.HTTPError,ValueError,TypeError,KeyError,IndexError) as exc:
-        raise DomainError('Погодный сервис временно недоступен. Попробуйте позже.') from exc
+        raise DomainError('Погодная станция пока не отвечает. Загляните в раздел «Погода» чуть позже.') from exc

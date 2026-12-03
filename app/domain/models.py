@@ -18,6 +18,7 @@ class User(Base):
     family_id: Mapped[int] = mapped_column(ForeignKey('families.id'), index=True)
     role: Mapped[str] = mapped_column(String(10))
     name: Mapped[str] = mapped_column(String(80))
+    profile_note: Mapped[str | None] = mapped_column(String(160), nullable=True)
     grade: Mapped[int | None] = mapped_column(Integer, nullable=True)
     selected_child: Mapped[str | None] = mapped_column(String(32), nullable=True)
     voice_reply: Mapped[bool] = mapped_column(Boolean, default=False)

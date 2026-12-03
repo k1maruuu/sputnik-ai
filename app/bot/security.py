@@ -26,7 +26,9 @@ class SecurityMiddleware(BaseMiddleware):
                 return await reject('Слишком много запросов. Повторите через минуту.')
             value=(m.text or '') if isinstance(event,Message) else ''
             cmd=value.split(maxsplit=1)[0].split('@')[0].lower() if value else ''
-            if cmd in ('/join','/demo','/revoke_invite'):
+            # Interactive join/demo count the submitted code when it is actually checked.
+            if (cmd=='/revoke_invite' or cmd=='/demo' and len(value.split())>1 or
+                    cmd=='/join' and len(value.split())>2):
                 limit=s.join_attempts_per_window if cmd!='/demo' else s.demo_attempts_per_window
                 if not await allow(self.redis,cmd[1:],uid,limit,s.join_window_seconds):
                     return await reject('Слишком много попыток. Попробуйте позже.')

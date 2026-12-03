@@ -3,6 +3,7 @@ from contextvars import ContextVar
 
 # Set by the controller, never accepted as a tool argument from the LLM.
 simple_tutor_context = ContextVar("simple_tutor_context", default=False)
+HISTORY_TURNS = 8
 
 
 def quota_mode(settings, quota):
@@ -21,12 +22,13 @@ def quota_mode(settings, quota):
     return 'normal'
 
 
-def compact_history(history, limit, max_messages=6):
+def compact_history(history, limit):
     """Retain complete recent messages, never cut a tool-call pair or user text."""
     result = []
-    pairs = history[-max_messages:]
+    pairs = history[-2 * HISTORY_TURNS:]
     while len(pairs) >= 2:
         user, assistant = pairs[-2:]
+        if not isinstance(user, dict) or not isinstance(assistant, dict): break
         if user.get('role')!='user' or assistant.get('role')!='assistant': break
         if any(not isinstance(m.get('content'),str) or 'tool_calls' in m for m in (user,assistant)): break
         size = len(user['content'])+len(assistant['content'])
