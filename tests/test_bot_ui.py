@@ -81,12 +81,18 @@ async def test_registration_screen_and_buttons(telegram):
     assert any(entity.type == 'code' for entity in guide.kwargs['entities'])
     telegram.accounts.register_parent.assert_not_awaited()
 
-    registered, = await telegram.send(views.REGISTER)
-    telegram.accounts.register_parent.assert_awaited_once_with(1, 'Тест', 'Якутск', 'Asia/Yakutsk')
+    prompt, = await telegram.send(views.REGISTER)
+    assert '/register_parent' in prompt.args[0]
+    telegram.accounts.register_parent.assert_not_awaited()
+    registered, = await telegram.send('/register_parent Анна')
+    telegram.accounts.register_parent.assert_awaited_once_with(1, 'Анна', 'Якутск', 'Asia/Yakutsk')
     assert views.REPORTS in keyboard_labels(registered)
 
-    joined, = await telegram.send('/join example-code 6')
-    telegram.accounts.join.assert_awaited_once_with(1, 'Тест', 'example-code', 6)
+    invalid, = await telegram.send('/join example-code 6')
+    assert 'ИМЯ' in invalid.args[0]
+    telegram.accounts.join.assert_not_awaited()
+    joined, = await telegram.send('/join example-code 6 Маша')
+    telegram.accounts.join.assert_awaited_once_with(1, 'Маша', 'example-code', 6)
     assert 'Школьник' in joined.kwargs['text']
     assert views.REPORTS not in keyboard_labels(joined)
 

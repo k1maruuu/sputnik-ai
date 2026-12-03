@@ -61,6 +61,8 @@ async def erase(s, uid, mode, expected_family, expected_members):
         await s.execute(delete(Document).where(Document.family_id==fid))
     else:
         await s.execute(delete(Document).where(Document.family_id==fid,Document.uploader_id==uid))
+    if not whole:
+        await s.execute(update(ShoppingItem).where(ShoppingItem.family_id==fid,ShoppingItem.creator_id.in_(ids)).values(creator_id=None))
     removed_public_ids=select(User.public_id).where(User.id.in_(ids))
     await s.execute(update(User).where(User.family_id==fid,User.selected_child.in_(removed_public_ids)).values(selected_child=None))
     await s.execute(delete(User).where(User.id.in_(ids)))

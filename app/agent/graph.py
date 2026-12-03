@@ -9,7 +9,7 @@ from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
 from pydantic import ValidationError
 from app.agent.tools import TOOLS, READ_ONLY, HUMAN_ONLY
-from app.agent.router import classify, next_agent, SCENARIOS
+from app.agent.router import classify, next_agent, SCENARIOS, Route, elementary_weather
 from app.agent.orchestrator import choose_model, can_parallel, receipt_answer
 from app.agent.state import Flows
 from app.agent.clarification import missing_slot
@@ -153,9 +153,13 @@ class Agent:
 
         async def route_request(state):
             nonlocal workflow_tool
-            route=await classify(self.llm,initial,user.role)
+            if elementary_weather(text):
+                route=Route(groups=['calendar'],complexity='simple',needs_tools=True)
+                workflow_tool='get_weather'
+            else:
+                route=await classify(self.llm,initial,user.role)
             groups=route.groups if route else ['family','calendar','tutor']
-            model=choose_model(settings,route)
+            model=choose_model(settings,route,text)
             if route and route.scenario:
                 workflow_tool=SCENARIOS[route.scenario][1]
                 if user.role not in TOOLS[workflow_tool].roles: workflow_tool=None
@@ -180,14 +184,14 @@ class Agent:
                 return {'next_node':'end','answer':decision.instruction}
             handoffs.append({'group':decision.group,'complexity':decision.complexity})
             details['handoffs']=handoffs.copy()
-            model_name=settings.router_model if (decision.complexity=='simple' and settings.router_tools_verified and (decision.group!='tutor' or settings.tutor_small_verified)) else settings.agent_model
+            model_name=settings.agent_model
             return {'active_group':decision.group,'instruction':decision.instruction,'model_name':model_name,'next_node':'model','handoff_start':len(outcomes)}
 
         def allowed_defs(groups,read_only=False):
             definitions=[t.definition() for t in TOOLS.values() if user.role in t.roles and t.group in groups and t.name not in HUMAN_ONLY
                     and (not read_only or t.name in READ_ONLY or t.name=='get_tasks')
                     and (workflow_tool is None or t.name==workflow_tool)]
-            if definitions:
+            if definitions and workflow_tool!='get_weather':
                 definitions.append(TOOLS['request_clarification'].definition())
             return definitions
 
@@ -211,6 +215,10 @@ class Agent:
                 except (ValueError,TypeError,ValidationError): raise LLMError('Модель передала некорректные параметры инструмента.',fallback=True)
                 calls.append({'id':c.id,'type':'function','function':{'name':name,'arguments':c.function.arguments}})
             if workflow_tool and len(calls)>1: raise LLMError('Комплексный сценарий выполняется одним вызовом.',fallback=True)
+            if workflow_tool=='get_weather' and calls and calls[0]['function']['name']=='get_weather':
+                from datetime import timedelta
+                day=datetime.now(ZoneInfo(family.timezone)).date()+timedelta(days=int('завтра' in text.casefold()))
+                calls[0]['function']['arguments']=json.dumps({'day':day.isoformat()})
             if len({c['id'] for c in calls})!=len(calls): raise LLMError('Повторяющиеся ID вызовов.',fallback=True)
             return calls
 
@@ -365,7 +373,7 @@ class Agent:
                 return {'messages':messages,'pending':[],'next_node':'end','answer':''}
             # A standalone simple tutoring action already returns a complete lesson/assessment.
             # Render its durable receipt, avoiding another model call that cannot add facts.
-            if (workflow_tool and workflow_tool not in READ_ONLY and batch_names==[workflow_tool]
+            if (workflow_tool and (workflow_tool not in READ_ONLY or workflow_tool=='get_weather') and batch_names==[workflow_tool]
                 and not failures and not deferred):
                 completed=True
                 return {'messages':messages,'pending':[],'next_node':'end','answer':''}
@@ -400,6 +408,8 @@ class Agent:
             # Only durable tool receipts can assert write success; don't trust free-form claims.
             if not committed: return 'Изменения не подтверждены. Уточните запрос и повторите.', 'failed'
             return receipt_answer(outcomes), 'completed'
-        if workflow_tool=='get_school_plan' and not result['answer']:
+        if (workflow_tool=='get_school_plan' and not result['answer']) or (len(outcomes)==1 and outcomes[0][0] in ('get_weather','get_children','get_parents','get_shopping_list')):
+            return receipt_answer(outcomes),'completed'
+        if outcomes and outcomes[-1][0]=='get_shopping_list' and all(n in ('get_parents','get_shopping_list') for n,_ in outcomes):
             return receipt_answer(outcomes),'completed'
         return result['answer'],'completed'

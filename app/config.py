@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     demo_access_code: SecretStr = SecretStr('')
     max_tool_rounds: int = Field(5, ge=1, le=20)
     max_pdf_bytes: int = Field(8 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024)
-    # Enable small-model tool execution only after scripts.check_api passes.
+    # Enable 10B for elementary weather only after scripts.check_api passes.
     router_tools_verified: bool = False
     llm_connect_timeout: int = Field(10, ge=1, le=60)
     llm_timeout: int = Field(60, ge=1, le=300)
@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     quota_total_tokens: int = Field(0, ge=0)
     quota_total_requests: int = Field(0, ge=0)
     large_model_enabled: bool = True
+    # Legacy environment compatibility; no longer enables small-model tutoring.
     tutor_small_verified: bool = False
     agent_history_chars: int = Field(6000, ge=500, le=24000)
     agent_output_tokens: int = Field(1000, ge=128, le=4000)

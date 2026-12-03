@@ -25,6 +25,7 @@ class ParentChildLink(Base):
     __tablename__ = 'parent_child_links'
     parent_id: Mapped[int] = mapped_column(ForeignKey('users.id'), primary_key=True)
     child_id: Mapped[int] = mapped_column(ForeignKey('users.id'), primary_key=True)
+    parent_alias: Mapped[str | None] = mapped_column(String(40), nullable=True)
 class Invite(Base):
     __tablename__ = 'invites'
     digest: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -88,6 +89,7 @@ class ShoppingItem(Base):
     family_id: Mapped[int] = mapped_column(ForeignKey('families.id'), index=True)
     title: Mapped[str] = mapped_column(String(200))
     purchased: Mapped[bool] = mapped_column(Boolean, default=False)
+    creator_id: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
 class HomeworkSession(Base):
     __tablename__ = 'homework_sessions'
     id: Mapped[int] = mapped_column(primary_key=True)

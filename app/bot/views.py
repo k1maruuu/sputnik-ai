@@ -13,6 +13,7 @@ WEATHER = '🌤 Погода'
 REPORTS = '📊 Отчёты'
 HELP = '❔ Помощь'
 CHILDREN = '👥 Школьники'
+PARENTS = '👨‍👩‍👧 Моя семья'
 BOOKS = '📚 Учебники'
 REMINDERS = '⏰ Напоминания'
 SETTINGS = '⚙️ Настройки'
@@ -44,7 +45,7 @@ START_KEYBOARD = _keyboard((REGISTER, HAVE_CODE), placeholder='Выберите,
 
 def main_keyboard(role):
     rows=[(TODAY,SCHEDULE),(TASKS,SHOPPING)]
-    rows.extend([(CHILDREN,REPORTS),(REMINDERS,BOOKS)] if role=='parent' else [(HOMEWORK,REMINDERS)])
+    rows.extend([(CHILDREN,REPORTS),(REMINDERS,BOOKS)] if role=='parent' else [(HOMEWORK,REMINDERS),(PARENTS,)])
     rows.extend([(WEATHER,SETTINGS),(HELP,)])
     return _keyboard(*rows,
         placeholder='Напишите сообщение или выберите раздел',
@@ -57,20 +58,20 @@ WELCOME = Text(
 )
 JOIN_HELP = Text(
     Bold('🔑 Вход по приглашению'), '\n\nПопросите код у родителя, который уже создал семью.',
-    '\n\n', Bold('Школьник'), '\n', Code('/join КОД 6'), '\nУкажите свой класс от 1 до 11.',
-    '\n\n', Bold('Родитель'), '\n', Code('/join КОД'),
+    '\n\n', Bold('Школьник'), '\n', Code('/join КОД 6 Саша'), '\nЗамените 6 на свой класс (1–11), Саша — на своё имя или псевдоним.',
+    '\n\n', Bold('Родитель'), '\n', Code('/join КОД Анна'), '\nАнна — имя или псевдоним родителя.',
 )
 HELP_SCREEN = Text(
     Bold('❔ Как пользоваться Зайчиком'), '\nНапишите вопрос или отправьте голосовое сообщение.',
     '\n\n', Bold('Быстрый доступ'), '\n/today — сегодня · /schedule — неделя\n',
     '/tasks — поручения · /shopping — покупки\n/homework тема — помощь с уроками\n/study — учебные сессии\n/weather — прогноз',
-    '\n\n', Bold('Семья и поручения'), '\n/register_parent — создать семью\n',
-    '/join КОД КЛАСС — войти по приглашению\n/done ID — отметить выполнение',
+    '\n\n', Bold('Семья и поручения'), '\n/register_parent Имя — создать семью\n',
+    '/join КОД КЛАСС ИМЯ — войти школьнику · /join КОД ИМЯ — родителю\n/done ID — отметить выполнение',
     '\n\n', Bold('Родителю'), '\n/invite — пригласить школьника\n/invite_parent — пригласить родителя\n',
-    '/invites — активные приглашения · /revoke_invite ID — отозвать\n/children — список и выбор школьника\n/reports [ID школьника] [day|week|month|custom ДАТА ДАТА] — отчёты\n/confirm ID комментарий — подтвердить поручение\nДля возврата на доработку с причиной используйте кнопку в поручениях или уведомлении\n/comment ID текст — отдельный комментарий\n',
+    '/invites — активные приглашения · /revoke_invite ID — отозвать\n/children — список и выбор школьника\n/reports [day|week|month|custom ДАТА ДАТА] — отчёты по выбранному школьнику\n/confirm ID комментарий — подтвердить поручение\nДля возврата на доработку с причиной используйте кнопку в поручениях или уведомлении\n/comment ID текст — отдельный комментарий\n',
     '/approvals — ожидающие согласования; /approve ID или /reject ID — ответить на запрос по календарю\n\nУчебники (для всей семьи): PDF с подписью 6 | Математика (без личных данных)\n/books — список и статус · /book_delete ID — удаление.',
     '\n\n', Bold('Незавершенные действия'), '\n/resume — продолжить · /pause — отложить\n/cancel — отменить · /new запрос — начать новый',
-    '\n\n', Bold('Настройки'), '\n/notifications — мои уведомления\n/retry_notification ID — повторить неудачную доставку\n/settings — настройки · /voice — озвучивание\n/reminders — напоминания · /menu — главное меню\n/forget — очистить контекст диалога\n/delete_account — удалить аккаунт\n/delete_family — удалить семью (последний родитель)',
+    '\n\n', Bold('Настройки'), '\n/notifications — мои уведомления\n/retry_notification ID — повторить неудачную доставку\n/my_name Имя — изменить своё имя\n/parents — мои родители (школьнику)\n/parent_name Имя | Мама — изменить обращение\n/name Имя — изменить имя школьника (родителю: сначала выбрать ребёнка в /children)\n/settings — настройки · /voice — озвучивание\n/reminders — напоминания · /menu — главное меню\n/forget — очистить контекст диалога\n/delete_account — удалить аккаунт\n/delete_family — удалить семью (последний родитель)',
 )
 HOMEWORK_SCREEN = Text(
     Bold('📚 Помощь с уроками'), '\n\nНапиши тему, которую хочешь разобрать.',
@@ -96,6 +97,7 @@ def _events(events, *, by_date=False):
         if event.get('source'):
             details.append(event['source'])
         if event.get('child'): details.append(event['child'])
+        if event.get('author'): details.append('Создал(а): '+event['author'])
         if 'id' in event:
             details.append(f"№{event['id']}")
         if 'diary_id' in event:
@@ -141,7 +143,7 @@ def tasks_screen(tasks):
     blocks = [Text(Bold(TASKS))]
     for task in tasks:
         due = datetime.fromisoformat(task['due']).strftime('%d.%m в %H:%M')
-        blocks.append(Text(Bold(task['description'] or 'Поручение'), '\n', Italic(f"№{task['id']} · До {due} · {('На проверке' if task.get('status')=='done' else 'На доработке' if task.get('attempt') else 'В работе')}")))
+        blocks.append(Text(Bold(task['description'] or 'Поручение'), '\nОт: '+task['author'] if task.get('author') else '', '\n', Italic(f"№{task['id']} · До {due} · {('На проверке' if task.get('status')=='done' else 'На доработке' if task.get('attempt') else 'В работе')}")))
     return blocks
 
 
@@ -154,7 +156,7 @@ def shopping_screen(items):
         group = [item for item in items if item['purchased'] == purchased]
         for index, item in enumerate(group):
             heading = Text(Bold(label), '\n') if index == 0 else ''
-            blocks.append(Text(heading, '• ', item['title'], '  ', Italic(f"№{item['id']}")))
+            blocks.append(Text(heading, '• ', item['title'], ' · '+item['author'] if item.get('author') else '', '  ', Italic(f"№{item['id']}")))
     return blocks
 
 
@@ -165,8 +167,13 @@ def children_screen(children):
     blocks = [Text(Bold('👥 Школьники'))]
     for child in children:
         grade = f" · {child['grade']} класс" if child['grade'] is not None else ''
-        blocks.append(Text(Bold(child['label']), grade, '\n', Code(child['id'])))
+        blocks.append(Text(Bold(child['label']), grade))
     return blocks
+
+
+def parents_screen(rows):
+    if not rows: return [Text(Bold(PARENTS), '\nНет связанных родителей.')]
+    return [Text(Bold(PARENTS)), *[Text(Bold(x['label']), ' · '+x['name'] if x.get('alias') else '') for x in rows], Text('Выберите родителя или используйте /parent_name Имя | Мама. Для сброса — /parent_name Мама | сброс.')]
 
 
 def action_screen(result):
@@ -188,7 +195,7 @@ def reports_screen(report):
     for task in report['tasks']:
         day = date.fromisoformat(task['day']).strftime('%d.%m.%Y')
         status = 'На доработке' if task['status']=='active' and task.get('attempt') else TASK_STATUSES.get(task['status'], task['status'])
-        blocks.append(Text(Bold(task['description'] or 'Поручение'), '\n', Italic(f"№{task['id']} · {day} · {status}"),
+        blocks.append(Text(Bold(task['description'] or 'Поручение'), '\nОт: '+task['author'] if task.get('author') else '', '\n', Italic(f"№{task['id']} · {day} · {status}"),
                            '\nВыполнено: '+task['completed_at'] if task.get('completed_at') else '',
                            '\nПодтверждено: '+task['confirmed_at'] if task.get('confirmed_at') else '',
                            '\nКомментарий при подтверждении: '+task['comment'] if task['comment'] else ''))

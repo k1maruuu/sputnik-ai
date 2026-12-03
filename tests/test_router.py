@@ -2,18 +2,35 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import pytest
 from pydantic import ValidationError
-from app.agent.router import Route, classify, next_agent
+from app.agent.router import Route, classify, next_agent, elementary_weather
 from app.agent.orchestrator import choose_model, can_parallel, receipt_answer
 from app.integrations.llm import LLMError
 from app.config import Settings
 
 @pytest.mark.parametrize('group',['family','calendar'])
-def test_small_model_only_if_verified(group):
+def test_non_weather_tools_always_medium(group):
     route=Route(groups=[group],complexity='simple',needs_tools=True)
     config=Settings(_env_file=None,router_tools_verified=False)
     assert choose_model(config,route)==config.agent_model
     config.router_tools_verified=True
-    assert choose_model(config,route)==config.router_model
+    assert choose_model(config,route)==config.agent_model
+
+
+@pytest.mark.parametrize('text',['Погода','Какая погода сегодня?','Какая будет погода завтра?', 'Покажи погоду завтра'])
+def test_elementary_weather_only_if_verified(text):
+    route=Route(groups=['calendar'],complexity='simple',needs_tools=True)
+    config=Settings(_env_file=None,router_tools_verified=False)
+    assert elementary_weather(text)
+    assert choose_model(config,route,text)==config.agent_model
+    config.router_tools_verified=True
+    assert choose_model(config,route,text)==config.router_model
+
+@pytest.mark.parametrize('text',['Погода и расписание завтра','Напомни про погоду','Какая погода завтра и что купить?', 'Покажи покупки', 'Что взять в школу?'])
+def test_other_requests_never_use_small(text):
+    config=Settings(_env_file=None,router_tools_verified=True,tutor_small_verified=True)
+    route=Route(groups=['calendar'],complexity='simple',needs_tools=True)
+    assert not elementary_weather(text)
+    assert choose_model(config,route,text)==config.agent_model
 
 
 def test_complex_and_tutor_controller_use_medium():
@@ -30,6 +47,7 @@ def test_invalid_routes(groups,needs_tools):
 async def test_router_fallback_and_auth_failure():
     llm=SimpleNamespace(settings=Settings(_env_file=None),json=AsyncMock(return_value={'groups':['invalid']}))
     assert await classify(llm,[],'child') is None
+    assert llm.json.await_args.args[1]==llm.settings.agent_model
     llm.json.side_effect=LLMError('bad format',fallback=True)
     assert await classify(llm,[],'child') is None
     llm.json.side_effect=LLMError('auth')
@@ -50,3 +68,13 @@ def test_parallel_safety():
 def test_pending_approval_and_errors_are_not_success_claims():
     text=receipt_answer([('change_calendar_event',{'pending_approval':42}),('create_task',{'error':'Нет доступа'})])
     assert 'пока не изменено' in text and 'Не выполнено' in text
+
+
+
+def test_render_children_and_shopping_no_technical_values():
+    child_id='a'*32
+    text=receipt_answer([('get_children',[{'id':child_id,'label':'Маша','grade':6}]),
+        ('get_shopping_list',[{'id':6,'title':'Бананы','purchased':False},{'id':7,'title':'Хлеб','purchased':True}])])
+    assert child_id not in text and 'Маша — 6 класс' in text
+    assert 'Нужно купить:\n• Бананы' in text and 'Уже куплено:\n• Хлеб' in text
+    assert 'False' not in text and 'True' not in text and '6 Бананы' not in text

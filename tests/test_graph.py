@@ -43,25 +43,49 @@ async def test_no_tools_answer():
     l.json.assert_not_awaited(); l.chat.assert_not_awaited()
 
 
-async def test_verified_small_calendar_full_loop():
+async def test_medium_calendar_full_loop_even_when_small_verified():
     a,u,f,l,r,d=setup()
     l.json.return_value={'groups':['calendar'],'complexity':'simple','needs_tools':True}
     l.chat.side_effect=[call('get_calendar_events',{'day':'2026-12-01'}),Message(content='Событий нет')]
     r.execute.return_value=[]
     answer,status=await a._run_graph(u,f,'Календарь на завтра',[],'rid',[],d)
     assert answer=='Событий нет' and status=='completed'
-    assert all(c.kwargs['model']==l.settings.router_model for c in l.chat.call_args_list)
+    assert all(c.kwargs['model']==l.settings.agent_model for c in l.chat.call_args_list)
     assert l.chat.call_args.args[0][-1]['role']=='tool'
+
+
+async def test_weather_only_small_and_restricted_tools():
+    a,u,f,l,r,d=setup()
+    l.chat.return_value=call('get_weather',{'day':'2026-12-01'})
+    r.execute.return_value={'city':'Якутск','date':'2026-12-01','min_c':-20,'max_c':-15,'clothes':'Шапка','source':'Open-Meteo'}
+    answer,status=await a._run_graph(u,f,'Какая погода завтра?',[],'rid',[],d)
+    assert status=='completed' and 'Шапка' in answer
+    l.json.assert_not_awaited()
+    assert l.chat.await_count==1 and l.chat.await_args.kwargs['model']==l.settings.router_model
+    assert {t['function']['name'] for t in l.chat.await_args.kwargs['tools']}=={'get_weather'}
+    assert r.execute.await_count==1
+    from datetime import datetime,timedelta
+    from zoneinfo import ZoneInfo
+    assert r.execute.await_args.args[2]['day']==str(datetime.now(ZoneInfo(f.timezone)).date()+timedelta(days=1))
 
 
 async def test_small_falls_back_before_any_mutation():
     a,u,f,l,r,d=setup()
-    l.json.return_value={'groups':['calendar'],'complexity':'simple','needs_tools':True}
-    l.chat.side_effect=[call('create_calendar_event',{'bad':'value'}),call('get_calendar_events',{'day':'2026-12-01'}),Message(content='Событий нет')]
-    r.execute.return_value=[]
-    answer,status=await a._run_graph(u,f,'Календарь',[],'rid',[],d)
+    l.chat.side_effect=[call('create_calendar_event',{'bad':'value'}),call('get_weather',{})]
+    r.execute.return_value={'city':'Якутск','date':'2026-12-01','min_c':-20,'max_c':-15,'clothes':'Шапка','source':'Open-Meteo'}
+    answer,status=await a._run_graph(u,f,'Погода',[],'rid',[],d)
     assert status=='completed' and r.execute.await_count==1
-    assert l.chat.call_args_list[1].kwargs['model']==l.settings.agent_model
+    assert [c.kwargs['model'] for c in l.chat.call_args_list]==[l.settings.router_model,l.settings.agent_model]
+
+
+async def test_shopping_answer_ignores_raw_model_output():
+    a,u,f,l,r,d=setup()
+    l.json.return_value={'groups':['family'],'complexity':'simple','needs_tools':True}
+    l.chat.side_effect=[call('get_shopping_list',{}),Message(content='false 6 бананы')]
+    r.execute.return_value=[{'id':6,'title':'Бананы','purchased':False}]
+    answer,status=await a._run_graph(u,f,'Что купить?',[],'rid',[],d)
+    assert status=='completed' and answer=='Нужно купить:\n• Бананы'
+    assert all(c.kwargs['model']==l.settings.agent_model for c in l.chat.call_args_list)
 
 
 async def test_supervisor_passes_results_between_specialists():

@@ -31,13 +31,13 @@ def test_absolute_thresholds_and_context_limits():
     assert compact_history([{'role':'user','content':'long text'},{'role':'assistant','content':'OK'}],2)==[]
 
 
-def test_simple_tutor_controller_requires_both_flags():
+def test_simple_tutor_controller_always_uses_medium():
     route=Route(groups=['tutor'],needs_tools=True,complexity='simple')
     for tools,tutor in [(False,True),(True,False),(False,False)]:
         s=settings(router_tools_verified=tools,tutor_small_verified=tutor)
         assert choose_model(s,route)==s.agent_model
     s=settings(router_tools_verified=True,tutor_small_verified=True)
-    assert choose_model(s,route)==s.router_model
+    assert choose_model(s,route)==s.agent_model
 
 
 def fake_tutor(mode='normal',**config):
@@ -55,11 +55,11 @@ async def test_default_tutor_uses_medium_once():
     assert [c.args[1] for c in llm.json.await_args_list]==[llm.settings.agent_model]
 
 
-async def test_verified_small_then_medium_on_invalid_schema():
+async def test_medium_then_large_on_invalid_schema_even_with_legacy_small_flag():
     tutor,llm=fake_tutor(tutor_small_verified=True)
     llm.json.side_effect=[{'bad':1},VALID]
     await tutor.structured([],Lesson,lambda x:len(x.questions)==2,small=True)
-    assert [c.args[1] for c in llm.json.await_args_list]==[llm.settings.router_model,llm.settings.agent_model]
+    assert [c.args[1] for c in llm.json.await_args_list]==[llm.settings.agent_model,llm.settings.tutor_model]
 
 
 async def test_large_only_after_medium_failure_and_normal_quota():

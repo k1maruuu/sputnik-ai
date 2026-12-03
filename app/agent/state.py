@@ -95,7 +95,9 @@ class Flows:
     async def candidates(self,svc,name,field,args,query=''):
         limit=self.settings.flow_choices_limit
         # Query only objects accessible to the current actor. No options supplied by LLM.
-        if field=='child_id':
+        if field=='parent_id':
+            rows=[{'value':x['id'],'label':x['label']+(f" — {x['name']}" if x['alias'] else '')} for x in await svc.parent_profiles()]
+        elif field=='child_id':
             rows=[{'value':x['id'],'label':x['label']} for x in await svc.children()]
         elif field in ('oid','task_id'):
             ids=await self.child_ids(svc)

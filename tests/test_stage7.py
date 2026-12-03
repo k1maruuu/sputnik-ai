@@ -254,3 +254,111 @@ async def test_diary_lesson_preserves_rag_source(family):
     text=render('prepare_diary_lesson',result)
     assert 'Синтетический учебник, стр. 4' in text and 'Материалы учебника не найдены' not in text
     assert registry.tutor.rag.retrieve.await_args.args[-1]=='Математика Обыкновенные дроби'
+
+
+async def test_named_children_selection_and_rename(family):
+    db,s,p,c,outsider,registry,flows,llm=family
+    c.u.name='Маша'
+    sibling=User(id=14,family_id=p.f.id,role='child',name='Петя',grade=4)
+    db.add(sibling); db.flush(); db.add(ParentChildLink(parent_id=p.u.id,child_id=sibling.id)); db.flush()
+    rows=await p.children()
+    assert [x['label'] for x in rows]==['Маша','Петя']
+    assert [x['id'] for x in rows]==[c.u.public_id,sibling.public_id]
+    with pytest.raises(DomainError,match='Выберите школьника'):
+        await p.rename_child('Аня')
+    await p.select_child(sibling.public_id)
+    await p.rename_child('Миша')
+    assert sibling.name=='Миша' and c.u.name=='Маша'
+    assert await p.selected_child()==sibling.public_id
+    await c.rename_child('Миша')
+    rows=await p.children()
+    assert {x['label'] for x in rows}=={'Миша (1)','Миша (2)'}
+    assert {x['id'] for x in rows}=={c.u.public_id,sibling.public_id}
+    with pytest.raises(DomainError): await p.select_child(outsider.u.public_id)
+    assert await p.selected_child()==sibling.public_id
+
+
+async def test_join_requires_explicit_child_name_and_grade(family):
+    from app.domain.services import Accounts
+    db,s,p,c,outsider,registry,flows,llm=family
+    accounts=Accounts(s)
+    token=await accounts.invite(p.u.id,'child'); db.flush()
+    with pytest.raises(DomainError): await accounts.join(15,'Саша',token)
+    with pytest.raises(DomainError): await accounts.join(15,'<имя>',token,6)
+    assert await accounts.join(15,'Саша',token,6)=='child'
+    db.flush()
+    assert db.get(User,15).name=='Саша'
+    assert any(x['label']=='Саша' for x in await p.children())
+
+
+async def test_parent_names_are_per_child_and_reset(family):
+    db,s,p,c,outsider,registry,_,_=family
+    parent2=db.get(User,12)
+    p.u.name='Анна'; parent2.name='Иван'
+    sibling=User(id=14,family_id=p.f.id,role='child',name='Петя',grade=4)
+    db.add_all([sibling,ParentChildLink(parent_id=11,child_id=14),ParentChildLink(parent_id=12,child_id=14)]); db.flush()
+    sibling_svc=Services(s,sibling,p.f)
+    assert {x['label'] for x in await c.parent_profiles()}=={'Анна','Иван'}
+    await registry.execute(c,'set_parent_alias',{'parent_id':p.u.public_id,'alias':'Мама'})
+    await c.set_parent_alias(parent2.public_id,'Папа')
+    assert {x['label'] for x in await c.parent_profiles()}=={'Мама','Папа'}
+    assert {x['label'] for x in await sibling_svc.parent_profiles()}=={'Анна','Иван'}
+    await p.rename_self('Аня')
+    assert next(x for x in await c.parent_profiles() if x['id']==p.u.public_id)['label']=='Мама'
+    assert 'Аня' in {x['label'] for x in await sibling_svc.parent_profiles()}
+    await c.set_parent_alias(p.u.public_id,None)
+    assert 'Аня' in {x['label'] for x in await c.parent_profiles()}
+    assert p.u.name=='Аня'
+
+
+async def test_parent_alias_access_and_validation(family):
+    db,s,p,c,outsider,registry,_,_=family
+    foreign_parent=User(id=22,family_id=outsider.f.id,role='parent',name='Чужой')
+    db.add_all([foreign_parent,ParentChildLink(parent_id=22,child_id=outsider.u.id)]); db.flush()
+    with pytest.raises(DomainError): await c.set_parent_alias(foreign_parent.public_id,'Мама')
+    with pytest.raises(DomainError): await outsider.set_parent_alias(p.u.public_id,'Мама')
+    with pytest.raises(DomainError): await p.set_parent_alias(p.u.public_id,'Мама')
+    with pytest.raises(DomainError): await registry.execute(p,'get_parents',{})
+    with pytest.raises(DomainError): await c.set_parent_alias(p.u.public_id,'123')
+    with pytest.raises(DomainError): await c.rename_self('')
+    assert not db.get(ParentChildLink,(11,13)).parent_alias
+    assert await c.parents()==[11,12]
+
+
+async def test_parent_attribution_and_shopping_filter(family):
+    from app.domain.models import ShoppingItem, Event
+    db,s,p,c,outsider,registry,_,_=family
+    p.u.name='Анна'; db.get(User,12).name='Иван'; await c.set_parent_alias(p.u.public_id,'Мама')
+    db.add_all([ShoppingItem(family_id=p.f.id,title='Бананы',creator_id=11),ShoppingItem(family_id=p.f.id,title='Хлеб',creator_id=12),ShoppingItem(family_id=p.f.id,title='Старое'),ShoppingItem(family_id=outsider.f.id,title='Чужое',creator_id=outsider.u.id)])
+    dt=datetime.now(timezone.utc)+timedelta(days=1)
+    db.add(Event(family_id=p.f.id,creator_id=11,calendar='family',title='Прогулка',starts_at=dt))
+    db.flush()
+    rows=await c.shopping(); assert {x['title']:x['author'] for x in rows}=={'Бананы':'Мама','Хлеб':'Иван','Старое':None}
+    filtered=await registry.execute(c,'get_shopping_list',{'parent_id':p.u.public_id})
+    assert [x['title'] for x in filtered]==['Бананы']
+    with pytest.raises(DomainError): await c.shopping(outsider.u.public_id)
+    with pytest.raises(DomainError): await p.shopping(p.u.public_id)
+    events=await c.events(dt.astimezone(ZoneInfo(c.f.timezone)).date().isoformat(),calendar='family')
+    assert events[0]['author']=='Мама'
+    shown=render('get_parents',await c.parent_profiles())
+    assert 'Мама' in shown and p.u.public_id not in shown
+    assert 'False' not in render('get_shopping_list',rows)
+
+
+async def test_parent_task_filter_and_ambiguity(family):
+    db,s,p,c,outsider,registry,flows,_=family
+    p.u.name='Анна'; db.get(User,12).name='Иван'
+    await c.set_parent_alias(p.u.public_id,'Мама')
+    await c.set_parent_alias(db.get(User,12).public_id,'Мама')
+    rows=await c.parent_profiles()
+    assert {x['label'] for x in rows}=={'Мама (1)','Мама (2)'}
+    choices,_=await flows.candidates(c,'set_parent_alias','parent_id',{},'Мама')
+    assert len(choices)==2 and all('Мама' in x['label'] for x in choices)
+    await p.create_task('Помыть посуду',p.today.isoformat(),'23:59')
+    other=Services(s,db.get(User,12),p.f)
+    await other.create_task('Купить хлеб',p.today.isoformat(),'23:59')
+    tasks=await c.tasks(parent_id=p.u.public_id)
+    assert [x['description'] for x in tasks]==['Помыть посуду']
+    assert tasks[0]['author'].startswith('Мама')
+    with pytest.raises(DomainError): await c.tasks(parent_id=outsider.u.public_id)
+    assert p.u.public_id not in render('get_tasks',tasks)

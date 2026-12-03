@@ -5,7 +5,7 @@ from pydantic import ValidationError
 from app.agent.tools import TOOLS
 from app.agent.schemas import iso_day, clock, iso_datetime
 
-PROMPTS={'homework_id':'Какое домашнее задание разобрать?', 'offset_minutes':'Через сколько минут после уроков?', 'day':'На какую дату? Напишите «сегодня», «завтра» или ГГГГ-ММ-ДД.',
+PROMPTS={'parent_id':'Кого из родителей вы имеете в виду?', 'alias':'Как называть родителя?', 'homework_id':'Какое домашнее задание разобрать?', 'offset_minutes':'Через сколько минут после уроков?', 'day':'На какую дату? Напишите «сегодня», «завтра» или ГГГГ-ММ-ДД.',
     'end_clock':'Во сколько заканчивается урок? ЧЧ:ММ.', 'subject':'Какой предмет?', 'content':'Что задали?', 'entry_id':'Выберите запись дневника.', 'titles':'Перечислите товары через запятую.', 'reminder_minutes':'За сколько минут напомнить? 0 — отключить.',
     'clock':'Во сколько? Укажите время в формате ЧЧ:ММ.',
     'starts_at':'На какую дату и время? Например, завтра 15:00.',
@@ -22,7 +22,7 @@ PROMPTS={'homework_id':'Какое домашнее задание разобр�
     'action':'Какое действие выполнить?', 'session_id':'Выберите учебную сессию.',
     'change_id':'Выберите запрос на согласование.', 'accept':'Подтвердить или отклонить?',
     'answers':'Ответьте на контрольные вопросы; укажите ответы по одному на строку.'}
-OBJECT_FIELDS={'homework_id','child_id','oid','task_id','event_id','item_id','rule_id','session_id','change_id','entry_id'}
+OBJECT_FIELDS={'parent_id','homework_id','child_id','oid','task_id','event_id','item_id','rule_id','session_id','change_id','entry_id'}
 
 
 def missing_slot(name,args):

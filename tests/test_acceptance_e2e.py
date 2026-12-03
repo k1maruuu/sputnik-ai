@@ -108,11 +108,11 @@ async def test_family_text_voice_delivery_and_restart(monkeypatch):
     try:
         async with Bot("123456:test_token") as bot:
             assert "Зайчик" in await send(bot, parent, text="/start")
-            assert "Семья создана" in await send(bot, parent, text=REGISTER)
+            assert "Семья создана" in await send(bot, parent, text="/register_parent Анна")
             invite = await send(bot, parent, text="/invite")
-            join = re.search(r"/join\s+\S+\s+6", invite)
+            join = re.search(r"/join\s+\S+\s+6\s+<имя>", invite)
             assert join
-            assert "Школьник" in await send(bot, child, text=join.group())
+            assert "Школьник" in await send(bot, child, text=join.group().replace("<имя>", "Саша"))
             day = datetime.now(ZoneInfo(settings.timezone)).date().isoformat()
             llm.chat.side_effect = [
                 call("create_task", {"description": "Собрать портфель", "day": day, "clock": "23:59"}, "create"),

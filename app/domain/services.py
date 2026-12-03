@@ -1,4 +1,5 @@
 import hashlib
+from collections import Counter
 import secrets
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -72,14 +73,22 @@ async def finish_event_change(s,c,status):
         row.status='COMPLETED' if status=='approved' else 'FAILED'; row.active=False
         row.updated_at=now(); row.revision+=1; row.payload={**row.payload,'decision':status}
 
+def child_name(value):
+    name=' '.join(value.split()) if isinstance(value,str) else ''
+    require(1<=len(name)<=40 and any(c.isalpha() for c in name) and all(c.isalpha() or c in " -'’" for c in name),
+            'Введите имя или короткий псевдоним (до 40 символов, без цифр и личных данных).')
+    return name
+
+
 class Accounts:
     def __init__(self,s,settings=None): self.s=s; self.settings=settings
     async def register_parent(self,uid,name,city,tz,*,demo=False):
         require(not await self.s.get(User,uid),'Аккаунт уже зарегистрирован.')
         require(valid_city(city),'Укажите только название города.')
         ZoneInfo(tz)
+        name=child_name(name)
         f=Family(city=city,timezone=tz,is_demo=demo); self.s.add(f); await self.s.flush()
-        self.s.add(User(id=uid,family_id=f.id,role='parent',name='Родитель' if demo else name[:80])); await self.s.flush()
+        self.s.add(User(id=uid,family_id=f.id,role='parent',name=name)); await self.s.flush()
         return f.id
     async def parent_family(self,uid):
         u=await self.s.get(User,uid); require(u and u.role=='parent')
@@ -123,8 +132,10 @@ class Accounts:
             require(self.settings is None or self.settings.demo_mode,'Демо отключено.')
             members=await self.s.scalar(select(func.count()).select_from(User).where(User.family_id==f.id))
             require(inv.role=='child' and members<getattr(self.settings,'demo_max_members',2),'Лимит демосемьи достигнут.')
-        require(inv.role!='child' or (grade is None or 1<=grade<=11),'Класс от 1 до 11.')
-        u=User(id=uid,name=('Школьник' if inv.role=='child' else 'Родитель') if f.is_demo else name[:80],family_id=inv.family_id,role=inv.role,grade=grade if inv.role=='child' else None)
+        require(inv.role!='child' or (grade is not None and 1<=grade<=11),'Для школьника: /join КОД КЛАСС ИМЯ (класс от 1 до 11).')
+        require(inv.role!='parent' or grade is None,'Для родителя: /join КОД ИМЯ.')
+        name=child_name(name)
+        u=User(id=uid,name=name,family_id=inv.family_id,role=inv.role,grade=grade if inv.role=='child' else None)
         self.s.add(u); await self.s.flush(); inv.used=True
         others=(await self.s.scalars(select(User).where(User.family_id==u.family_id,User.role!=u.role))).all()
         for other in others:
@@ -142,7 +153,21 @@ class Services:
     async def children(self):
         self.parent()
         rows=(await self.s.scalars(select(User).join(ParentChildLink,ParentChildLink.child_id==User.id).where(ParentChildLink.parent_id==self.u.id,User.family_id==self.f.id,User.role=='child'))).all()
-        return [{'id':x.public_id,'label':f'Школьник {i+1}','grade':x.grade} for i,x in enumerate(sorted(rows,key=lambda item:item.public_id))]
+        rows=sorted(rows,key=lambda x:(x.name.casefold(),x.public_id))
+        counts=Counter(x.name.casefold() for x in rows); seen=Counter()
+        result=[]
+        for x in rows:
+            key=x.name.casefold(); seen[key]+=1
+            label=x.name if counts[key]==1 else f'{x.name} ({seen[key]})'
+            result.append({'id':x.public_id,'label':label,'grade':x.grade})
+        return result
+    async def rename_child(self,name):
+        name=child_name(name)
+        cid=await self.target()
+        child=await self.s.get(User,cid,with_for_update=True)
+        require(child and child.family_id==self.f.id and child.role=='child')
+        child.name=name
+        return name
     async def selected_child(self):
         if self.u.role!='parent' or not getattr(self.u,'selected_child',None): return None
         return self.u.selected_child if any(x['id']==self.u.selected_child for x in await self.children()) else None
@@ -164,6 +189,48 @@ class Services:
     async def parents(self):
         self.child()
         return (await self.s.scalars(select(ParentChildLink.parent_id).join(User,User.id==ParentChildLink.parent_id).where(ParentChildLink.child_id==self.u.id,User.family_id==self.f.id,User.role=='parent'))).all()
+    async def parent_profiles(self):
+        self.child()
+        rows=(await self.s.execute(select(User,ParentChildLink).join(ParentChildLink,ParentChildLink.parent_id==User.id)
+              .where(ParentChildLink.child_id==self.u.id,User.family_id==self.f.id,User.role=='parent'))).all()
+        rows=sorted(rows,key=lambda pair:((pair[1].parent_alias or pair[0].name).casefold(),pair[0].public_id))
+        counts=Counter((link.parent_alias or user.name).casefold() for user,link in rows); seen=Counter()
+        result=[]
+        for user,link in rows:
+            label=link.parent_alias or user.name; key=label.casefold(); seen[key]+=1
+            if counts[key]>1: label=f'{label} ({seen[key]})'
+            result.append({'id':user.public_id,'label':label,'name':user.name,'alias':link.parent_alias})
+        return result
+    async def rename_self(self,name):
+        name=child_name(name)
+        actor=await self.s.get(User,self.u.id,with_for_update=True)
+        require(actor and actor.family_id==self.f.id and actor.role==self.u.role)
+        actor.name=name
+        return name
+    async def set_parent_alias(self,parent_id,alias):
+        self.child()
+        row=(await self.s.execute(select(User,ParentChildLink).join(ParentChildLink,ParentChildLink.parent_id==User.id)
+             .where(ParentChildLink.child_id==self.u.id,User.family_id==self.f.id,User.role=='parent',User.public_id==parent_id)
+             .with_for_update())).one_or_none()
+        require(row,'Родитель не найден среди ваших связанных родителей.','not_found')
+        parent,link=row
+        link.parent_alias=child_name(alias) if alias is not None else None
+        return {'label':link.parent_alias or parent.name,'name':parent.name}
+    async def parent_actor(self,parent_id):
+        self.child()
+        uid=await self.s.scalar(select(User.id).join(ParentChildLink,ParentChildLink.parent_id==User.id).where(ParentChildLink.child_id==self.u.id,User.family_id==self.f.id,User.role=='parent',User.public_id==parent_id))
+        require(uid is not None,'Родитель не найден среди ваших связанных родителей.','not_found')
+        return uid
+    async def creator_labels(self,ids):
+        ids={i for i in ids if i is not None}
+        if not ids: return {}
+        users=(await self.s.scalars(select(User).where(User.family_id==self.f.id,User.id.in_(ids)))).all()
+        labels={u.id:u.name for u in users if self.u.role!='child' or u.role!='parent'}
+        if self.u.role=='child':
+            by_public={u.public_id:u.id for u in users}
+            # Keep the same disambiguated labels as the family screen.
+            labels.update({by_public[x['id']]:x['label'] for x in await self.parent_profiles() if x['id'] in by_public})
+        return labels
     async def diary_provider(self,child_id=None,provider_factory=None):
         from app.integrations.diary import PostgresDiaryProvider
         cid=await self.target(child_id)
@@ -210,12 +277,14 @@ class Services:
         rows=[]
         for i in range(days): rows.extend(await provider.homework(start+timedelta(days=i),subject))
         return rows
-    async def tasks(self,child_id=None):
+    async def tasks(self,child_id=None,parent_id=None):
         cid=await self.target(child_id)
-        tasks=(await self.s.scalars(select(Task).where(Task.family_id==self.f.id,Task.child_id==cid,Task.active.is_(True)).order_by(Task.id).with_for_update())).all()
+        authors_filter=[] if parent_id is None else [Task.creator_id==await self.parent_actor(parent_id)]
+        tasks=(await self.s.scalars(select(Task).where(Task.family_id==self.f.id,Task.child_id==cid,Task.active.is_(True),*authors_filter).order_by(Task.id).with_for_update())).all()
         for t in tasks: await recover_task(self.s,t,self.f,self.today,self.recovery_days)
-        rows=(await self.s.execute(select(TaskOccurrence,Task).join(Task).where(Task.family_id==self.f.id,Task.child_id==cid,Task.active.is_(True),TaskOccurrence.status=='active',TaskOccurrence.day<=self.today,or_(Task.recurrence=='once',TaskOccurrence.day==self.today,TaskOccurrence.attempt>0)).order_by(TaskOccurrence.due_at))).all()
-        return [{'id':o.id,'description':t.description,'task_id':t.id,'attempt':o.attempt,'status':o.status,'due':o.due_at.astimezone(ZoneInfo(self.f.timezone)).isoformat()} for o,t in rows]
+        rows=(await self.s.execute(select(TaskOccurrence,Task).join(Task).where(Task.family_id==self.f.id,Task.child_id==cid,Task.active.is_(True),*authors_filter,TaskOccurrence.status=='active',TaskOccurrence.day<=self.today,or_(Task.recurrence=='once',TaskOccurrence.day==self.today,TaskOccurrence.attempt>0)).order_by(TaskOccurrence.due_at))).all()
+        authors=await self.creator_labels(t.creator_id for _,t in rows)
+        return [{'id':o.id,'description':t.description,'task_id':t.id,'attempt':o.attempt,'status':o.status,'due':o.due_at.astimezone(ZoneInfo(self.f.timezone)).isoformat(),'author':authors.get(t.creator_id,'Родитель')} for o,t in rows]
     async def create_task(self,description,day,clock,child_id=None,recurrence='once',weekdays=None,reminder=0):
         self.parent(); cid=await self.target(child_id); start=date.fromisoformat(day); require(len(clock)==5,'Время HH:MM.'); time.fromisoformat(clock)
         require(start>=self.today,'Дата не может быть в прошлом.'); require(recurrence in ('once','daily','weekly','weekdays')); require(0<=reminder<=10080)
@@ -305,9 +374,12 @@ class Services:
                 await self.s.delete(o)
         await self.s.flush(); await materialize(self.s,t,self.f,effective)
         return {'task_id':task_id,'recurrence':recurrence,'effective_from':str(effective)}
-    async def shopping(self):
-        rows=(await self.s.scalars(select(ShoppingItem).where(ShoppingItem.family_id==self.f.id).order_by(ShoppingItem.id))).all()
-        return [{'id':x.id,'title':x.title,'purchased':x.purchased} for x in rows]
+    async def shopping(self,parent_id=None):
+        query=select(ShoppingItem).where(ShoppingItem.family_id==self.f.id)
+        if parent_id is not None: query=query.where(ShoppingItem.creator_id==await self.parent_actor(parent_id))
+        rows=(await self.s.scalars(query.order_by(ShoppingItem.id))).all()
+        authors=await self.creator_labels(x.creator_id for x in rows)
+        return [{'id':x.id,'title':x.title,'purchased':x.purchased,'author':authors.get(x.creator_id)} for x in rows]
     @staticmethod
     def shopping_key(title): return ' '.join(title.split()).casefold().replace('ё','е')
     async def lock_shopping(self):
@@ -324,7 +396,7 @@ class Services:
         titles=list({self.shopping_key(t):' '.join(t.split()) for t in titles}.values())
         duplicates=await self.shopping_duplicates(titles)
         require(not duplicates or allow_duplicates,'Такие товары уже есть: '+', '.join(x['title'] for x in duplicates)+'. Подтвердите повторное добавление.','conflict')
-        rows=[ShoppingItem(family_id=self.f.id,title=t) for t in titles]
+        rows=[ShoppingItem(family_id=self.f.id,title=t,creator_id=self.u.id) for t in titles]
         self.s.add_all(rows); await self.s.flush()
         return {'items':[{'id':x.id,'title':x.title} for x in rows]}
     async def add_item(self,title,*,allow_duplicates=False):
@@ -337,20 +409,22 @@ class Services:
             x.purchased=True
             if self.u.role=='child':
                 for pid in await self.parents(): await enqueue(self.s,pid,f'🛒 Куплено: {x.title}',key=f'shop:{x.id}:{pid}',kind='shopping_done',child_id=self.u.id)
-        return {'id':item_id,'action':action}
+        return {'id':item_id,'action':action,'title':x.title}
     async def events(self,day,days=1,calendar='both',child_id=None):
         require(1<=days<=7 and calendar in ('both','school','family')); start=local_dt(day+'T00:00',self.f.timezone); end=local_dt((date.fromisoformat(day)+timedelta(days=days)).isoformat()+'T00:00',self.f.timezone)
         cond=[]; labels={}
         if calendar in ('both','family'): cond.append(and_(Event.calendar=='family',Event.child_id.is_(None)))
         if calendar in ('both','school'):
             child_id=child_id or await self.selected_child()
-            if self.u.role=='parent' and child_id is None:
-                labels={await self.target(x['id']):x['label'] for x in await self.children()}
+            if self.u.role=='parent':
+                if child_id is not None: await self.target(child_id)
+                labels={await self.target(x['id']):x['label'] for x in await self.children() if child_id is None or x['id']==child_id}
                 ids=list(labels)
             else: ids=[await self.target(child_id)]
             cond.append(and_(Event.calendar=='school',Event.child_id.in_(ids)))
         rows=(await self.s.scalars(select(Event).where(Event.family_id==self.f.id,Event.cancelled.is_(False),Event.starts_at>=start,Event.starts_at<end,or_(*cond)).order_by(Event.starts_at))).all()
-        return [{'id':e.id,'title':e.title,'calendar':e.calendar,'time':e.starts_at.astimezone(ZoneInfo(self.f.timezone)).isoformat(),'reminder_minutes':e.reminder_minutes,'source':'Личный календарь' if e.calendar=='school' else 'Семейный календарь',**({'child':labels[e.child_id]} if e.child_id in labels else {})} for e in rows]
+        authors=await self.creator_labels(e.creator_id for e in rows)
+        return [{'id':e.id,'author':authors.get(e.creator_id),'title':e.title,'calendar':e.calendar,'time':e.starts_at.astimezone(ZoneInfo(self.f.timezone)).isoformat(),'reminder_minutes':e.reminder_minutes,'source':'Личный календарь' if e.calendar=='school' else 'Семейный календарь',**({'child':labels[e.child_id]} if e.child_id in labels else {})} for e in rows]
     async def create_event(self,title,starts_at,calendar='family',child_id=None,reminder_minutes=30):
         require(calendar in ('school','family') and 0<=reminder_minutes<=10080); dt=local_dt(starts_at,self.f.timezone); require(dt>now(),'Время уже прошло.')
         e=Event(family_id=self.f.id,creator_id=self.u.id,child_id=await self.target(child_id) if calendar=='school' else None,calendar=calendar,title=title[:200],starts_at=dt,reminder_minutes=reminder_minutes)

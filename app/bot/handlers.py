@@ -101,7 +101,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         middleware=SecurityMiddleware(settings,sessions,redis)
         r.message.outer_middleware(middleware); r.callback_query.outer_middleware(middleware)
     async def account(m,s):
-        u=await s.get(User,m.from_user.id); require(u,'Сначала /start или /join КОД КЛАСС.'); f=await s.get(Family,u.family_id); return u,f
+        u=await s.get(User,m.from_user.id); require(u,'Сначала /start или /join КОД КЛАСС ИМЯ.'); f=await s.get(Family,u.family_id); return u,f
     async def execute(m, fn, screen=None, clarify=None):
         try:
             async with sessions.begin() as s:
@@ -136,32 +136,85 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     async def join_help(m: Message):
         await m.answer(**views.JOIN_HELP.as_kwargs())
 
+    async def create_family(m,name):
+        try:
+            async with sessions.begin() as s: await Accounts(s,settings).register_parent(m.from_user.id,name,settings.default_city,settings.timezone)
+            if redis is not None: await redis.delete(f'ui:prompt:{m.from_user.id}')
+            screen = Text(Bold('🐰 Семья создана'), '\n\nПригласите школьника командой /invite.')
+            await m.answer(**screen.as_kwargs(), reply_markup=views.main_keyboard('parent'))
+        except DomainError as e: await m.answer(str(e)+' /register_parent Имя')
+
     @r.message(Command('register_parent'))
     @r.message(F.text == views.REGISTER)
     async def register(m:Message):
-        try:
-            async with sessions.begin() as s: await Accounts(s,settings).register_parent(m.from_user.id,m.from_user.first_name,settings.default_city,settings.timezone)
-            screen = Text(Bold('🐰 Семья создана'), '\n\nПригласите школьника командой /invite.')
-            await m.answer(**screen.as_kwargs(), reply_markup=views.main_keyboard('parent'))
-        except DomainError as e: await m.answer(str(e))
+        name=args(m)
+        if name: return await create_family(m,name)
+        if redis is None: return await m.answer('Введите своё имя или псевдоним: /register_parent Анна')
+        async with sessions() as s: existing=await s.get(User,m.from_user.id)
+        if existing: return await m.answer('Аккаунт уже зарегистрирован. /my_name Имя')
+        await ask_reply(m,'Зайчик · регистрация родителя\nКак вас зовут? Напишите имя или псевдоним, или «отмена».')
     @r.message(Command('invite','invite_parent'))
     async def invite(m:Message):
         try:
             role='parent' if (m.text or '').split()[0].split('@')[0]=='/invite_parent' else 'child'
             async with sessions.begin() as s: token=await Accounts(s,settings).invite(m.from_user.id,role)
-            command = f'/join {token} 6' if role == 'child' else f'/join {token}'
+            command = f'/join {token} 6 <имя>' if role == 'child' else f'/join {token} <имя>'
             screen = Text(Bold('🔑 Приглашение в семью'), '\nДействует 30 минут. Передайте только члену семьи.',
-                          '\n\n', Code(command), '\nУкажите класс школьника вместо 6.' if role == 'child' else '')
+                          '\n\n', Code(command), '\nЗамените 6 на класс, а <имя> — на имя или псевдоним школьника (например, Саша).' if role == 'child' else 'Замените <имя> на имя или псевдоним родителя.')
             await m.answer(**screen.as_kwargs())
         except DomainError as e: await m.answer(str(e))
     @r.message(Command('join'))
     async def join(m:Message):
         try:
-            parts=args(m).split(); require(1<=len(parts)<=2,'Используйте /join КОД КЛАСС.'); grade=int(parts[1]) if len(parts)==2 else None; require(grade is None or 1<=grade<=11,'Класс от 1 до 11.')
-            async with sessions.begin() as s: role=await Accounts(s,settings).join(m.from_user.id,m.from_user.first_name,parts[0],grade)
+            parts=args(m).split(maxsplit=2)
+            require(len(parts)>=2,'Школьник: /join КОД КЛАСС ИМЯ. Родитель: /join КОД ИМЯ.')
+            grade=int(parts[1]) if parts[1].isdecimal() else None
+            require(grade is None or (len(parts)==3 and 1<=grade<=11),'Школьник: /join КОД КЛАСС ИМЯ (класс от 1 до 11).')
+            name=parts[2] if grade is not None else ' '.join(parts[1:])
+            async with sessions.begin() as s: role=await Accounts(s,settings).join(m.from_user.id,name,parts[0],grade)
             screen = Text(Bold('🐰 Вы в семье'), '\nРоль — ', views.ROLE_NAMES[role], '.')
             await m.answer(**screen.as_kwargs(), reply_markup=views.main_keyboard(role))
         except (ValueError,DomainError) as e: await m.answer(str(e))
+    @r.message(Command('name'))
+    async def rename(m:Message):
+        try:
+            async with sessions.begin() as s:
+                u,f=await account(m,s); name=await Services(s,u,f).rename_child(args(m))
+            if redis is not None: await redis.delete(f'chat:{m.from_user.id}')
+            await m.answer(f'Имя школьника сохранено: {name}.')
+        except DomainError as e:
+            if e.code=='clarification_required': await children(m)
+            else: await m.answer(str(e))
+    @r.message(Command('my_name'))
+    async def own_name(m:Message):
+        async def change(svc): return 'Ваше имя сохранено: '+await svc.rename_self(args(m))+'.'
+        await execute(m,change)
+        if redis is not None: await redis.delete(f'chat:{m.from_user.id}')
+
+    @r.message(Command('parents'))
+    @r.message(F.text == views.PARENTS)
+    async def parents_screen(m:Message):
+        try:
+            async with sessions() as s:
+                u,f=await account(m,s); rows=await Services(s,u,f).parent_profiles()
+            await send_list(m,rows,views.parents_screen,lambda x:[[('Назвать '+x['label'],f"ui:parent_alias:{x['id']}")]] if redis is not None else [])
+        except DomainError as e: await m.answer(str(e))
+        except Exception: await m.answer('Не удалось получить список родителей.')
+
+    @r.message(Command('parent_name'))
+    async def parent_name(m:Message):
+        name,sep,alias=args(m).partition('|')
+        if not sep or not name.strip() or not alias.strip():
+            return await m.answer('Формат: /parent_name Имя | Мама. Для сброса: /parent_name Мама | сброс. Список: /parents.')
+        async def change(svc):
+            rows=await svc.parent_profiles(); query=name.strip().casefold()
+            matches=[x for x in rows if query in (x['label'].casefold(),x['name'].casefold())]
+            require(len(matches)==1,'Выберите конкретного родителя в /parents.')
+            result=await svc.set_parent_alias(matches[0]['id'],None if alias.strip().casefold()=='сброс' else alias.strip())
+            return 'Обращение сохранено: '+result['label']+'.'
+        await execute(m,change)
+        if redis is not None: await redis.delete(f'chat:{m.from_user.id}')
+
     @r.message(Command('invites'))
     async def invitations(m:Message):
         try:
@@ -262,7 +315,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     async def preferences(m:Message):
         try:
             async with sessions() as s: u,f=await account(m,s)
-            await m.answer('⚙️ Настройки\nОзвучивание: '+('включено' if u.voice_reply else 'выключено'),reply_markup=ui_keyboard([[('Выключить озвучивание' if u.voice_reply else 'Включить озвучивание',f'ui:voice:{int(not u.voice_reply)}')],[('Продолжить диалог','ui:resume'),('Отменить диалог','ui:cancel')],[('Согласования календаря','ui:approvals')],[('Главное меню','ui:menu')]]))
+            await m.answer('⚙️ Настройки\nОзвучивание: '+('включено' if u.voice_reply else 'выключено')+'\n'+('Изменить своё имя: /name Имя' if u.role=='child' else 'Изменить имя школьника: выберите его в /children, затем /name Имя')+'\nСвоё имя: /my_name Имя'+('\nМои родители: /parents' if u.role=='child' else ''),reply_markup=ui_keyboard([[('Выключить озвучивание' if u.voice_reply else 'Включить озвучивание',f'ui:voice:{int(not u.voice_reply)}')],[('Продолжить диалог','ui:resume'),('Отменить диалог','ui:cancel')],[('Согласования календаря','ui:approvals')],[('Главное меню','ui:menu')]]))
         except DomainError as e: await m.answer(str(e))
 
     @r.message(Command('approvals'))
@@ -329,7 +382,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             if params['period']=='custom' and len(parts)==2:
                 params['start'],params['end']=parts; parts=[]
             if parts or params['period'] not in ('day','week','month','custom'):
-                return await m.answer('Формат: /reports [ID школьника] [day|week|month|custom YYYY-MM-DD YYYY-MM-DD]')
+                return await m.answer('Выберите школьника в /children. Формат: /reports [day|week|month|custom YYYY-MM-DD YYYY-MM-DD]')
         async def get(svc):
             report_dates(svc.today,params.get('start'),params.get('end'),params.get('period','week'))
             return await svc.reports(**params)
@@ -383,7 +436,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                     fid=await Accounts(s,settings).register_parent(m.from_user.id,'Родитель',settings.default_city,settings.timezone,demo=True)
                     u=await s.get(User,m.from_user.id); f=await s.get(Family,fid)
                     token=await Accounts(s,settings).invite(u.id,'child')
-                    result=f'Демосемья создана. Подключите отдельный аккаунт школьника: /join {token} 6. Затем повторите /demo с кодом для заполнения данных.'
+                    result=f'Демосемья создана. Подключите отдельный аккаунт школьника: /join {token} 6 Саша. Затем повторите /demo с кодом для заполнения данных.'
                 else:
                     f=await s.get(Family,u.family_id); require(f and f.is_demo and u.role=='parent','Демо доступно только отдельной демосемье. Не смешивайте реальные и демонстрационные данные.')
                     svc=Services(s,u,f,getattr(settings,'task_recovery_days',14)); children=await svc.children()
@@ -400,6 +453,14 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                             result='Демо заполнено. /today, /tasks, /shopping.'
             await answer(m,result)
         except DomainError as e: await m.answer(str(e))
+    async def child_names_in_answer(u,f,result):
+        if not re.search(r'\b[0-9a-f]{32}\b',result): return result
+        async with sessions() as s:
+            svc=Services(s,u,f); rows=await (svc.children() if u.role=='parent' else svc.parent_profiles())
+        for row in rows:
+            result=result.replace(row['id'],row['label'])
+        return result
+
     async def send_agent_result(m,u,result,show_suspended=False):
         row=await agent.flows.active(u)
         markup=flow_keyboard(row) if row and flow_prompt(row) in result else None
@@ -436,6 +497,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 elif not text.startswith('/'):
                     history=(history+[{'role':'user','content':redact_text(text,model_secrets(settings))},{'role':'assistant','content':redact_text(result,model_secrets(settings))}])[-8:]
                     await redis.set(key,json.dumps(history,ensure_ascii=False),ex=86400)
+                result=await child_names_in_answer(u,f,result)
                 await send_agent_result(m,u,result,show_suspended=text=='/resume')
             if u.voice_reply and not text.startswith('/') and direct_tool is None:
                 try:
@@ -466,7 +528,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 async with processing(c.message):
                     result=await agent.run(u,f,'',[],request_id=f'telegram-callback:{c.id}',action=action)
                 # State revision/ownership prevents a second execution even from a new callback ID.
-                await send_agent_result(c.message.model_copy(update={'from_user':c.from_user}),u,result)
+                await send_agent_result(c.message.model_copy(update={'from_user':c.from_user}),u,await child_names_in_answer(u,f,result))
         except DomainError as e: await c.message.answer(str(e))
         except Exception: await c.message.answer('Не удалось обработать выбор. /resume')
 
@@ -628,10 +690,11 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 await m.answer(f'Этот PDF уже есть в вашей семье (№{ident}). Повторная индексация не запущена. /books')
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось принять PDF. Попробуйте позже.')
-    async def ask_reply(m,prompt):
+    async def ask_reply(m,prompt,*,parent_id=None):
         require(redis is not None,'Сервис диалога недоступен.')
         message=await m.answer(prompt,reply_markup=ForceReply())
-        await redis.set(f'ui:prompt:{m.from_user.id}',str(message.message_id),ex=900)
+        value=str(message.message_id) if parent_id is None else json.dumps({'message':str(message.message_id),'parent_id':parent_id})
+        await redis.set(f'ui:prompt:{m.from_user.id}',value,ex=900)
 
     async def ui_reply(m,text):
         quoted=m.reply_to_message
@@ -639,11 +702,20 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         prompt=quoted.text or ''
         if not prompt.startswith('Зайчик · '): return False
         key=f'ui:prompt:{m.from_user.id}'
-        if redis is None or await redis.get(key)!=str(quoted.message_id):
+        stored=await redis.get(key) if redis is not None else None
+        payload=json.loads(stored) if stored and stored.startswith('{') else {}
+        if (payload.get('message') if payload else stored)!=str(quoted.message_id):
             await m.answer('Запрос устарел или отменён. Откройте раздел заново.'); return True
         await redis.delete(key)
         if text.strip().casefold() in ('отмена','cancel') and prompt.startswith('Зайчик · '):
             await m.answer('Действие отменено.'); return True
+        if prompt=='Зайчик · регистрация родителя\nКак вас зовут? Напишите имя или псевдоним, или «отмена».':
+            await create_family(m,text); return True
+        if payload.get('parent_id') and prompt.startswith('Зайчик · обращение к родителю'):
+            async def change(svc):
+                result=await svc.set_parent_alias(payload['parent_id'],None if text.strip().casefold()=='сброс' else text)
+                return 'Обращение сохранено: '+result['label']+'.'
+            await execute(m,change); await redis.delete(f'chat:{m.from_user.id}'); return True
         match=re.fullmatch(r'Зайчик · возврат №(\d+) / попытка (\d+)\nНапишите причину возврата или «отмена».',prompt)
         if match:
             await execute(m,lambda svc:svc.reject_task(int(match[1]),int(match[2]),text),views.action_screen); return True
@@ -709,8 +781,13 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                     async with processing(m):
                         result=await agent.run(u,f,'/'+action,[],request_id=f'telegram-callback:{c.id}')
                     await redis.delete(f'chat:{u.id}')
-                    await send_agent_result(m,u,result,show_suspended=action=='resume')
+                    await send_agent_result(m,u,await child_names_in_answer(u,f,result),show_suspended=action=='resume')
                 return
+            if action=='parent_alias' and len(values)==1:
+                async with sessions() as s:
+                    u,f=await account(c,s); rows=await Services(s,u,f).parent_profiles()
+                row=next((x for x in rows if x['id']==values[0]),None); require(row,'Родитель не найден.')
+                await ask_reply(m,'Зайчик · обращение к родителю '+row['name']+'\nНапишите имя, «сброс» или «отмена».',parent_id=row['id']); return
             if action in ('child','child_clear'):
                 require((action=='child_clear' and not values) or (action=='child' and len(values)==1 and re.fullmatch(r'[0-9a-f]{32}',values[0])),'Кнопка устарела.')
                 async with sessions.begin() as s:

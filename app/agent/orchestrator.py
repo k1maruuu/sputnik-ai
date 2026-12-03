@@ -1,6 +1,7 @@
 """Routing policy and factual presentation of committed results."""
 import json
 from app.agent.tools import TOOLS, READ_ONLY
+from app.agent.router import elementary_weather
 
 GROUP_GUIDANCE = {
     'family':'Работай с поручениями, покупками и отчетами через инструменты family.',
@@ -22,13 +23,11 @@ LABELS = {'create_task_after_school':'Поручение после уроков
     'explain_homework_topic':'Учебная сессия создана', 'evaluate_control_answers':'Результат проверки'}
 
 
-def choose_model(settings, route):
-    if route is None or route.complexity=='complex' or len(route.groups)>1:
-        return settings.agent_model
-    # The tutor tool selects its own teaching model; simple controller calls can use 10B.
-    # Tutor tool schemas require the separate tutor capability check as well.
-    if route.groups==['tutor'] and not settings.tutor_small_verified: return settings.agent_model
-    if not route.needs_tools or settings.router_tools_verified: return settings.router_model
+def choose_model(settings, route, text=''):
+    if (route and route.groups==['calendar'] and route.complexity=='simple'
+            and route.needs_tools and not route.scenario and elementary_weather(text)
+            and settings.router_tools_verified):
+        return settings.router_model
     return settings.agent_model
 
 
@@ -52,9 +51,34 @@ def render(name, data):
     if name in ('explain_homework_topic','prepare_diary_lesson') and isinstance(data,dict):
         sources='\n'.join(f'{x["title"]}, стр. {x["page"]}' for x in data.get('sources',[]))
         return f'{data.get("explanation", "")}\n\nСессия №{data.get("session_id")}\nКогда будешь готов: /study_ready {data.get("session_id")}\nДругое объяснение: /study_explain {data.get("session_id")}'+ ('\nНайденные материалы учебников:\n'+sources if sources else '\nМатериалы учебника не найдены или недоступны; объяснение основано на общих знаниях модели.')
+    if name=='get_parents' and isinstance(data,list):
+        return 'Родители:\n'+'\n'.join('• '+x['label']+(f" — {x['name']}" if x.get('alias') else '') for x in data) if data else 'Нет связанных родителей.'
+    if name=='set_parent_alias' and isinstance(data,dict):
+        return f"Обращение сохранено: {data['label']}."
+    if name=='get_children' and isinstance(data,list):
+        return 'Школьники:\n'+'\n'.join('• '+x['label']+(f" — {x['grade']} класс" if x.get('grade') else '') for x in data) if data else 'Нет подключённых школьников.'
+    if name=='get_tasks' and isinstance(data,list):
+        if not data: return 'Нет активных поручений.'
+        return 'Поручения:\n'+'\n'.join('• '+(x.get('description') or 'Поручение')+(f" — от: {x['author']}" if x.get('author') else '')+(f"; до {x['due']}" if x.get('due') else '') for x in data)
+    if name=='get_shopping_list' and isinstance(data,list):
+        if not data: return 'Список покупок пуст.'
+        groups=[]
+        for purchased,title in ((False,'Нужно купить'),(True,'Уже куплено')):
+            items=[x['title']+(f" (добавил(а): {x['author']})" if x.get('author') else '') for x in data if x['purchased']==purchased]
+            if items: groups.append(title+':\n'+'\n'.join('• '+x for x in items))
+        return '\n\n'.join(groups)
+    if name=='get_weather' and isinstance(data,dict):
+        temp=' … '.join(f'{v:+g}' for v in (data.get('min_c'),data.get('max_c')) if v is not None)
+        lines=[f'Погода в городе {data["city"]} на {data["date"]}: '+(temp+' °C' if temp else 'температура недоступна')]
+        if data.get('precipitation_probability') is not None: lines.append(f'Вероятность осадков: {data["precipitation_probability"]}%.')
+        if data.get('feels_min_c') is not None: lines.append(f'Ощущается от {data["feels_min_c"]:+g} °C.')
+        if data.get('wind_kmh') is not None: lines.append(f'Ветер до {data["wind_kmh"]:g} км/ч.')
+        lines.append(data['clothes']); return '\n'.join(lines)
     if name in ('add_shopping_items','add_to_shopping_list') and isinstance(data,dict):
         items=data.get('items') or [data]
-        return '🛒 Добавлено:\n'+'\n'.join(f"• {x['title']} · №{x['id']}" for x in items)
+        return '🛒 Добавлено:\n'+'\n'.join(f"• {x['title']}" for x in items)
+    if name=='change_shopping_item' and isinstance(data,dict) and data.get('title'):
+        return ('Куплено: ' if data['action']=='buy' else 'Удалено: ')+data['title']
     if name=='get_reports' and isinstance(data,dict):
         from app.bot.views import reports_screen
         return '\n\n'.join(block.render()[0] for block in reports_screen(data))
@@ -73,6 +97,8 @@ def render(name, data):
 
 
 def receipt_answer(results, reason=''):
+    if any(n=='set_parent_alias' and isinstance(d,dict) and 'label' in d for n,d in results):
+        results=[(n,d) for n,d in results if n!='get_parents']
     lines=[render(name,data) for name,data in results]
     if reason: lines.append(reason)
     return '\n\n'.join(lines) or 'Не удалось завершить запрос. Уточните его или повторите позже.'

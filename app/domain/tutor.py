@@ -45,8 +45,7 @@ class Tutor:
         s = self.llm.settings
         mode = await self.llm.budget_mode()
         if mode=='exhausted': raise LLMError('Конкурсная квота GigaChat исчерпана.')
-        models = [s.router_model] if small and s.tutor_small_verified else []
-        models.append(s.agent_model)
+        models = [s.agent_model]  # 10B is not used for educational content, even with legacy flags.
         if s.large_model_enabled and mode == 'normal':
             models.append(s.tutor_model)
         for model in dict.fromkeys(models):

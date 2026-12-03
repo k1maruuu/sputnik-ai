@@ -51,11 +51,12 @@ async def school_plan(svc, day, child_id=None, *, include_homework=True, provide
     # poison the other reads. A parent's digest covers only linked children.
     target=date.fromisoformat(day)
     require(svc.today<=target<=svc.today+timedelta(days=6),'План доступен на ближайшие семь дней.')
-    if svc.u.role=='parent' and child_id is None:
-        children=await svc.children()
+    if svc.u.role=='parent':
+        if child_id is not None: await svc.target(child_id)
+        children=[x for x in await svc.children() if child_id is None or x['id']==child_id]
     else:
         await svc.target(child_id)
-        children=[{'id':child_id,'label':'Школьник'}]
+        children=[{'id':child_id,'label':svc.u.name or 'Школьник'}]
     result={'day':day,'children':[], 'unavailable':[]}
 
     async def read(label, action, default):
