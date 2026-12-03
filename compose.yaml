@@ -14,6 +14,8 @@ services:
     restart: unless-stopped
   redis:
     image: redis:7-alpine
+    command: [redis-server, --appendonly, "yes", --appendfsync, everysec]
+    volumes: [redisdata:/data]
     healthcheck:
       test: [CMD, redis-cli, ping]
       interval: 5s
@@ -26,8 +28,60 @@ services:
     depends_on:
       db: {condition: service_healthy}
       redis: {condition: service_healthy}
-    command: [sh, -c, 'alembic upgrade head && python -m app.main']
+    command: [sh, -c, 'alembic upgrade head && exec python -m app.main']
     ports: ['127.0.0.1:8000:8000']
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    stop_grace_period: 150s
+    restart: unless-stopped
+  backup:
+    image: pgvector/pgvector:pg16
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      PGHOST: db
+      PGDATABASE: zaychik
+      PGUSER: zaychik
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      PGCONNECT_TIMEOUT: 10
+    entrypoint: ["/bin/sh"]
+    command: ["/scripts/backup.sh"]
+    volumes:
+      - pgbackups:/backups
+      - ./scripts/backup.sh:/scripts/backup.sh:ro
+      - ./scripts/restore.sh:/scripts/restore.sh:ro
+    restart: unless-stopped
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    command: [--config.file=/etc/prometheus/prometheus.yml, --storage.tsdb.path=/prometheus, --storage.tsdb.retention.time=7d, --storage.tsdb.retention.size=256MB]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheusdata:/prometheus
+    ports: ['127.0.0.1:9090:9090']
+    restart: unless-stopped
+  grafana:
+    image: grafana/grafana:12.1.1
+    profiles: [monitoring]
+    depends_on: [prometheus]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+    entrypoint: [/bin/sh, -ec, 'test "$${#GF_SECURITY_ADMIN_PASSWORD}" -ge 12 || { echo "Set GRAFANA_ADMIN_PASSWORD (at least 12 characters)" >&2; exit 1; }; exec /run.sh']
+    volumes:
+      - grafanadata:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ['127.0.0.1:3000:3000']
     restart: unless-stopped
 volumes:
   pgdata:
+  redisdata:
+  pgbackups:
+  prometheusdata:
+  grafanadata:

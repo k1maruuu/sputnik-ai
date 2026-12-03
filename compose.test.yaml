@@ -1,0 +1,28 @@
+# Disposable acceptance services. Always use -p zaychik-acceptance.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: zaychik_test
+      POSTGRES_USER: zaychik_test
+      POSTGRES_PASSWORD: localtest_only
+    ports: ['127.0.0.1:55432:5432']
+    volumes: [test-pg:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U zaychik_test -d zaychik_test']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, 'yes', --appendfsync, everysec]
+    ports: ['127.0.0.1:56379:6379']
+    volumes: [test-redis:/data]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+volumes:
+  test-pg:
+  test-redis:
