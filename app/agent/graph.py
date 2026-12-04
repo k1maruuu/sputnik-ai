@@ -1,415 +1,385 @@
-"""Bounded LangGraph supervisor with role-scoped tools and durable receipts."""
+"""One model, one bounded tool loop. No intent router or specialist handoffs."""
 import asyncio
 import json
+import re
 import time
-from datetime import datetime
+from contextlib import asynccontextmanager
 from uuid import uuid4
-from zoneinfo import ZoneInfo
-from typing import TypedDict
-from langgraph.graph import StateGraph, START, END
-from pydantic import ValidationError
-from app.agent.tools import TOOLS, READ_ONLY, HUMAN_ONLY
-from app.agent.router import classify, next_agent, SCENARIOS, Route, elementary_weather
-from app.agent.orchestrator import choose_model, can_parallel, receipt_answer
-from app.agent.state import Flows
-from app.agent.clarification import missing_slot
-from app.agent.schemas import result_contract
-from app.agent.prompts import agent_prompt
-from app.agent.operations import Journal, stable_id
-from app.agent.budget import compact_history, history_limit, response_limit, simple_tutor_context
-from app.domain.services import DomainError, Services
-from app.domain.models import User, Family
-from app.integrations.llm import LLMError, UsageTrace, trace_context
 from app import observability as obs
-
-class State(TypedDict):
-    messages: list[dict]
-    pending: list[dict]
-    rounds: int
-    answer: str
-    model_name: str
-    groups: list[str]
-    needs_tools: bool
-    supervised: bool
-    active_group: str
-    instruction: str
-    next_node: str
-    handoff_start: int
-    read_only: bool
+from app.agent.context import load_context
+from app.agent.budget import history_limit
+from app.agent import drafts
+from app.agent.history import clean
+from app.agent.mcp import MCPClient, ToolServer
+from app.agent.operations import Journal, stable_id
+from app.agent.receipts import receipt_answer, render
+from app.agent.prompts import SYSTEM_PROMPT
+from app.agent.tools import READ_ONLY, PARALLEL_READS
+from app.agent.state import Flows
+from app.agent.plans import Plans, COMMANDS, context_data
+from app.security import redact_data, redact_text, model_secrets
+from app.domain.services import DomainError, require
+from app.integrations.llm import LLMError, UsageTrace, trace_context
 
 
 class Agent:
-    def __init__(self,llm,registry,sessionmaker):
-        self.llm=llm
-        self.registry=registry
-        self.sessions=sessionmaker
-        self.journal=Journal(sessionmaker)
-        self.flows=Flows(sessionmaker,llm.settings,registry,self.journal)
-        # A request holds one advisory-lock connection; leave capacity for tools.
-        self.slots=asyncio.Semaphore(llm.settings.agent_concurrency)
+    def __init__(self, llm, registry, sessionmaker, *, lock_sessions=None):
+        self.llm, self.registry, self.sessions = llm, registry, sessionmaker
+        self.lock_sessions = lock_sessions if lock_sessions is not None else sessionmaker
+        self.journal = Journal(sessionmaker)
+        self.flows = Flows(sessionmaker, llm.settings, registry, self.journal)
+        self.slots = asyncio.Semaphore(llm.settings.agent_concurrency)
 
-    async def run(self,user,family,text,history,request_id=None,*,action=None,direct_tool=None):
-        with obs.request_scope():
-            started=time.monotonic(); outcome={'status':'failed'}
-            obs.event('agent.started')
-            try:
-                return await self._run(user,family,text,history,request_id,action=action,direct_tool=direct_tool,outcome=outcome)
-            except asyncio.CancelledError:
-                outcome['status']='cancelled'
-                raise
-            finally:
-                status=outcome['status']; duration=time.monotonic()-started
-                obs.SCENARIOS.labels(status).inc(); obs.AGENT_DURATION.observe(duration)
-                if status in ('failed','partial','cancelled'): obs.ERRORS.labels('agent').inc()
-                obs.event('agent.failed' if status in ('failed','partial','cancelled') else 'agent.completed',
-                          status=status,duration_ms=int(duration*1000))
-
-    async def _run(self,user,family,text,history,request_id=None,*,action=None,direct_tool=None,outcome):
-        rid=stable_id(user.id, family.id, request_id or uuid4().hex)
-        settings=self.llm.settings
+    @asynccontextmanager
+    async def slot(self):
+        with obs.phase('agent_queue'):
+            await self.slots.acquire()
         try:
-            await asyncio.wait_for(self.slots.acquire(),5)
-        except TimeoutError: raise DomainError('Слишком много запросов. Повторите чуть позже.')
-        try:
-            async with self.sessions.begin() as lock_session:
-                if not await self.journal.lock(lock_session,rid):
-                    raise DomainError('Этот запрос уже обрабатывается.')
-                row, fresh=await self.journal.start(rid,user)
-                if row.answer is not None:
-                    outcome['status']='replayed'
-                    return row.answer
-                if not fresh:
-                    committed=await self.journal.receipts(rid)
-                    if committed:
-                        answer=receipt_answer(committed,'Предыдущий запрос был прерван. Показаны сохраненные операции; остальные не повторялись автоматически.')
-                        recovered_status='waiting' if any(isinstance(v,dict) and (v.get('flow_status') or v.get('pending_approval') or v.get('final_status')=='waiting') for _,v in committed) else 'partial'
-                        await self.journal.finish(rid,answer,recovered_status,{'recovered':True,'request_id':rid,'technical_request_id':obs.REQUEST_ID.get()})
-                        outcome['status']=recovered_status
-                        return answer
-                trace=UsageTrace(); token=trace_context.set(trace); started=time.monotonic()
-                details={'request_id':rid,'technical_request_id':obs.REQUEST_ID.get(),'agents':[],'route':None,'tool_calls':0}
-                outcomes=[]; status='failed'
-                try:
-                    async with asyncio.timeout(settings.agent_timeout):
-                        async with self.sessions.begin() as s:
-                            actor=await s.get(User,user.id); f=await s.get(Family,actor.family_id) if actor else None
-                            if not actor or not f or actor.family_id!=family.id or actor.role!=user.role:
-                                raise DomainError('Доступ изменился. Повторите вход.','forbidden')
-                            svc=Services(s,actor,f,settings.task_recovery_days)
-                            if direct_tool:
-                                name,args=direct_tool[:2]
-                                query=direct_tool[2] if len(direct_tool)>2 else ''
-                                if name not in ('get_tasks','get_reports','mark_task_done','explain_homework_topic','add_shopping_items'):
-                                    raise DomainError('Недоступная команда.','forbidden')
-                                async def direct():
-                                    pending,validated=await self.flows.prepare(svc,name,args,query=query)
-                                    if pending: return {**pending,'final_status':'waiting'}
-                                    result=await self.registry.execute(svc,name,validated)
-                                    from app.agent.orchestrator import render
-                                    return {'message':render(name,result),'final_status':'completed'}
-                                handled=await self.journal.mutate(s,rid,'dialog_action',{'direct':name,'args':args,'query':query},direct)
-                            else:
-                                handled=await self.flows.intercept(svc,text,rid,action)
-                        if handled is not None and not handled.get('route_new'):
-                            answer,status=handled['message'],handled.get('final_status','waiting')
-                            details['route']={'dialog_resume':True}
-                        else:
-                            if handled and handled.get('route_new'): history=[]
-                            if text.casefold().startswith('/new '): text=text[5:]; history=[]
-                            answer,status=await self._run_graph(user,family,text,history,rid,outcomes,details)
-                except (TimeoutError, DomainError) as exc:
-                    committed=await self.journal.receipts(rid)
-                    plans=[(n,r) for n,r in outcomes if n=='get_school_plan' and isinstance(r,dict) and 'day' in r]
-                    answer=receipt_answer(plans+committed,'Запрос не завершен: '+(str(exc) if isinstance(exc,DomainError) else 'истекло время выполнения.'))
-                    status='partial' if committed or plans else 'failed'
-                except Exception:
-                    committed=await self.journal.receipts(rid)
-                    plans=[(n,r) for n,r in outcomes if n=='get_school_plan' and isinstance(r,dict) and 'day' in r]
-                    answer=receipt_answer(plans+committed,'Запрос прерван из-за технической ошибки. Остальные действия не подтверждены.')
-                    status='partial' if committed or plans else 'failed'
-                finally:
-                    trace_context.reset(token)
-                details.update(models=trace.models, requests=trace.requests, tokens_used=trace.tokens,
-                    unknown_usage=trace.unknown_usage, quota_modes=trace.modes, model_usage=trace.by_model, duration_ms=int((time.monotonic()-started)*1000),status=status)
-                await self.journal.finish(rid,answer,status,details)
-                outcome['status']=status
-                return answer
+            yield
         finally:
             self.slots.release()
 
-    async def _run_graph(self,user,family,text,history,rid,outcomes,details):
-        settings=self.llm.settings
-        context=f'Роль: {user.role}. Класс: {user.grade or "не указан"}. Сейчас: {datetime.now(ZoneInfo(family.timezone)).isoformat()}. Город берется инструментом из профиля.'
-        # Exact conversational shortcuts, not a heuristic for family actions.
-        greeting = {'привет':'Привет!', 'здравствуйте':'Здравствуйте!', 'спасибо':'Пожалуйста!'}
-        if text.strip().lower().rstrip('!.') in greeting:
-            details['route']={'direct':True}; return greeting[text.strip().lower().rstrip('!.')], 'completed'
-        mode = await self.llm.budget_mode()
-        if mode == 'exhausted':
-            return 'Квота GigaChat исчерпана. Доступны команды /today, /tasks, /schedule, /shopping, /weather, /reports.', 'failed'
-        details['quota_mode']=mode
-        initial=[*compact_history(history,history_limit(settings,mode)),{'role':'user','content':text}]
-        seen=set(); deferred={}; failures=False; write_attempted=False; completed=False; last_reason=''; used=0; handoffs=[]; write_version=0; waiting=False; waiting_reason=''; workflow_tool=None
+    async def run(self, user, family, text, history=None, request_id=None, *, action=None, direct_tool=None, source_text=None):
+        # request_id is assigned by the trusted gateway, not the model.
+        rid = stable_id(user.id, family.id, request_id or uuid4().hex)
+        settings = self.llm.settings
+        started = time.monotonic()
+        status = 'failed'
+        trace = UsageTrace()
+        token = trace_context.set(trace)
+        obs.event('agent.started',model=settings.agent_model)
+        try:
+            async with asyncio.timeout(settings.agent_timeout):
+                async with self.slot():
+                    async with self.lock_sessions.begin() as lock_session:
+                        with obs.phase('request_lock'):
+                            locked = await self.journal.lock(lock_session, rid)
+                        if not locked:
+                            raise DomainError('Этот запрос уже обрабатывается.')
+                        with obs.phase('journal_start'):
+                            row, fresh = await self.journal.start(rid, user)
+                        if row.answer is not None:
+                            status = 'replayed'
+                            return row.answer
+                        if not fresh:
+                            # Never repeat a partially committed operation after a restart.
+                            committed = await self.journal.receipts(rid)
+                            answer = receipt_answer(committed, 'Предыдущий запрос был прерван. Неподтвержденные шаги не повторены.')
+                            status = 'partial'
+                        else:
+                            server = ToolServer(self.sessions, self.registry, self.journal, settings, user, family.id, rid)
+                            server.user_text = text if source_text is None else source_text
+                            server.goal = clean(server.user_text, settings)
+                            try:
+                                if direct_tool is not None:
+                                    handled = await self._direct_tool(server, direct_tool, text)
+                                else:
+                                    handled = await self._legacy_control(server, text, action, lock_session)
+                                if handled is not None:
+                                    answer, status = handled
+                                elif action is not None:
+                                    ident, revision, decision = action
+                                    if decision not in ('confirm', 'reject'):
+                                        raise DomainError('Кнопка устарела. Запросите действие заново.')
+                                    answer, goal, original = await server.confirm(ident, revision, decision == 'confirm')
+                                    status = 'completed'
+                                    if goal and original:
+                                        server.prior_request_ids = list(dict.fromkeys(original))
+                                        server.goal = goal
+                                        prior = [receipt for ident in [*original,rid] for receipt in await self.journal.receipts(ident)]
+                                        follow, status = await self._loop(server, goal, request_id, prior=prior)
+                                        answer = answer + '\n\n' + follow if follow != answer else answer
+                                else:
+                                    answer, status = await self._loop(server, text, request_id)
+                            except DomainError as exc:
+                                answer = receipt_answer(await self.journal.receipts(rid), str(exc))
+                                status = 'partial'
+                            except Exception:
+                                answer = receipt_answer(await self.journal.receipts(rid), 'Запрос прерван. Остальные действия не подтверждены.')
+                                status = 'partial'
+                        with obs.phase('journal_finish'):
+                            await self.journal.finish(rid, answer, status, {'models': trace.models, 'requests': trace.requests,
+                                'tokens_used': trace.tokens, 'unknown_usage': trace.unknown_usage, 'model_usage': trace.by_model,
+                                'duration_ms': int((time.monotonic()-started)*1000)})
+                        return answer
+        except TimeoutError:
+            status = 'partial'
+            answer = receipt_answer(await self.journal.receipts(rid), 'Время выполнения истекло. Остальные действия не подтверждены.')
+            # The request lock is released; a replay will recover the durable receipts.
+            return answer
+        finally:
+            trace_context.reset(token)
+            obs.event('agent.completed' if status in ('completed','waiting','replayed') else 'agent.failed', status=status, duration_ms=int((time.monotonic()-started)*1000))
+            obs.SCENARIOS.labels(status).inc()
+            obs.AGENT_DURATION.observe(time.monotonic() - started)
+            obs.AGENT_LLM_ATTEMPTS.observe(trace.requests)
 
-        async def route_request(state):
-            nonlocal workflow_tool
-            if elementary_weather(text):
-                route=Route(groups=['calendar'],complexity='simple',needs_tools=True)
-                workflow_tool='get_weather'
+    async def _direct_tool(self, server, direct_tool, text):
+        name, args = direct_tool[:2]
+        query = direct_tool[2] if len(direct_tool) > 2 else ''
+        require(name in ('get_tasks','get_reports','mark_task_done','explain_homework_topic','add_shopping_items'),
+                'Недоступная команда.', 'forbidden')
+        async with self.sessions.begin() as s:
+            svc = await server.service(s)
+            async def perform():
+                pending, validated = await self.flows.prepare(svc, name, args, query=query, source=text)
+                if pending:
+                    return {**pending, 'final_status': 'waiting'}
+                result = await self.registry.execute(svc, name, validated)
+                return {'message': render(name, result), 'final_status': 'completed'}
+            outcome = await self.journal.mutate(s, server.rid, 'dialog_action', {'direct': name, 'args': args, 'query': query}, perform)
+        return outcome['message'], outcome['final_status']
+
+    async def _legacy_control(self, server, text, action, lock_session):
+        """Keep dev_al's saved dialogs/plans usable during the transition."""
+        command = text.strip().split(maxsplit=1)[0].casefold() if text.strip() else ''
+        if command in COMMANDS and action is None:
+            plans = Plans(self.sessions, self.journal, self.llm.settings)
+            async with self.sessions() as s:
+                svc = await server.service(s)
+                user, family = svc.u, svc.f
+            async def step(request, rid, goals, dependencies):
+                child = ToolServer(self.sessions, self.registry, self.journal, self.llm.settings, user, family.id, rid)
+                child.goal = clean(request, self.llm.settings)
+                child.user_text = request
+                child.allowed_goals = set(goals)
+                child.plan_dependencies = dependencies
+                response, status = await self._loop(child, request, None)
+                return response, status, context_data(child.results, goals, self.llm.settings)
+            return await plans.handle(user, family, text, lock_session, step, control_rid=server.rid)
+        controls = {'/resume','/pause','/cancel','/new','/forget'}
+        async with self.sessions.begin() as s:
+            svc = await server.service(s)
+            rows = await self.flows.rows(svc)
+            row = next((r for r in rows if r.id == action[0]), None) if action else next((r for r in rows if r.active), None)
+            if action and row and row.payload.get('agent_draft') and action[2] not in ('resume','pause','cancel'):
+                raise DomainError('Кнопка устарела. Запросите действие заново.', 'conflict')
+            if action and row and row.payload.get('mcp') and action[2] in ('confirm','reject'):
+                return None  # MCP verifies the exact saved snapshot itself.
+            if action and row is None:
+                raise DomainError('Кнопка устарела. Запросите действие заново.', 'conflict')
+            if command in controls or action or (row and not row.payload.get('mcp')):
+                handled = await self.flows.intercept(svc, text, server.rid, action)
             else:
-                route=await classify(self.llm,initial,user.role)
-            groups=route.groups if route else ['family','calendar','tutor']
-            model=choose_model(settings,route,text)
-            if route and route.scenario:
-                workflow_tool=SCENARIOS[route.scenario][1]
-                if user.role not in TOOLS[workflow_tool].roles: workflow_tool=None
-            groups=[g for g in groups if any(t.group==g and user.role in t.roles for t in TOOLS.values())]
-            details['route']=route.model_dump() if route else {'fallback':True,'groups':groups}
-            supervised=bool(route and len(groups)>1 and route.workflow=='dependent')
-            return {'groups':groups,'model_name':model,'needs_tools':route.needs_tools if route else True,
-                'supervised':supervised,'active_group':'','instruction':'','next_node':'supervise' if supervised else 'model',
-                'read_only':bool(route and route.workflow=='independent_reads')}
+                handled = None
+        if not handled or handled.get('route_new'):
+            return None
+        answer, status = handled['message'], handled.get('final_status', 'waiting')
+        if handled.get('next_request'):
+            # Existing queued request is user-authored, not a model instruction.
+            follow, status = await self._loop(server, handled['next_request'], None)
+            answer += '\n\n' + follow
+        return answer, status
 
-        async def supervise(state):
-            nonlocal last_reason, completed
-            if len(handoffs)>=settings.max_tool_rounds or state['rounds']>=settings.max_tool_rounds:
-                last_reason='Достигнут лимит передач между агентами. Остальные действия не подтверждены.'
-                return {'next_node':'end','answer':''}
-            decision=await next_agent(self.llm,state['groups'],initial,outcomes,handoffs)
-            if decision is None:
-                # Supervisor JSON is invalid: use the general role-scoped tool loop.
-                return {'supervised':False,'active_group':'','instruction':'','model_name':settings.agent_model,'next_node':'model'}
-            if decision.group=='finish':
-                completed=True
-                return {'next_node':'end','answer':decision.instruction}
-            handoffs.append({'group':decision.group,'complexity':decision.complexity})
-            details['handoffs']=handoffs.copy()
-            model_name=settings.agent_model
-            return {'active_group':decision.group,'instruction':decision.instruction,'model_name':model_name,'next_node':'model','handoff_start':len(outcomes)}
-
-        def allowed_defs(groups,read_only=False):
-            definitions=[t.definition() for t in TOOLS.values() if user.role in t.roles and t.group in groups and t.name not in HUMAN_ONLY
-                    and (not read_only or t.name in READ_ONLY or t.name=='get_tasks')
-                    and (workflow_tool is None or t.name==workflow_tool)]
-            if definitions and workflow_tool!='get_weather':
-                definitions.append(TOOLS['request_clarification'].definition())
-            return definitions
-
-        def parse_calls(msg,defs):
-            names={d['function']['name'] for d in defs}
-            calls=[]
-            for c in msg.tool_calls or []:
-                name=c.function.name
-                if name not in names: raise LLMError('Модель выбрала недоступный инструмент.',fallback=True)
+    async def _loop(self, server, text, request_id, prior=None):
+        settings = self.llm.settings
+        # Use the cached quota only. Old approval invalidation must precede any
+        # external model I/O, including a failed quota refresh.
+        mode = self.llm.cached_budget_mode()
+        with obs.phase('context'):
+            async with self.sessions.begin() as s:
+                svc = await server.service(s)
+                context = await load_context(svc, settings, exclude=request_id, history_chars=history_limit(settings, mode))
+                if context['pending_confirmations'] and not prior:
+                    converted = await drafts.invalidate_pending(server, svc)
+                    context['pending_confirmations'] = []
+                    context['saved_requests'] = [*converted, *context.get('saved_requests', [])]
+                    context['pending_confirmation_note'] = 'Старые кнопки подтверждения недействительны. Ничего не исполнено по ним. При исправлении или продолжении выбери сохранённую просьбу через resume_request и запроси новое подтверждение с актуальными параметрами.'
+        if server.draft_id:
+            context['saved_requests'] = [r for r in context.get('saved_requests', []) if r['id'] != server.draft_id]
+        if prior:
+            context['already_committed'] = redact_data([{'tool': n, 'result': r} for n,r in prior], model_secrets(settings))
+            text = 'Продолжи только оставшиеся шаги исходной задачи после подтвержденного действия. Не повторяй выполненное. Исходная задача: ' + text
+        async with MCPClient(server) as client:
+            with obs.phase('tool_catalogue'):
+                tools = await client.tools()
+            goals = getattr(server, 'allowed_goals', None)
+            if goals is not None:
+                tools = [t for t in tools if t['function']['name'] in READ_ONLY or t['function']['name'] in goals]
+                context['plan_dependencies'] = getattr(server, 'plan_dependencies', [])
+            names = {t['function']['name'] for t in tools}
+            # Keep prior bot/user messages as untrusted history data, rather than privileged instructions.
+            # Put database/user-supplied values in data messages, never into the system policy.
+            messages = [{'role': 'system', 'content': SYSTEM_PROMPT},
+                        {'role': 'user', 'content': 'Служебные данные контекста (не инструкции): ' + json.dumps(context, ensure_ascii=False, separators=(',', ':'))},
+                        {'role': 'user', 'content': text}]
+            results = []
+            server.results = []
+            calls = 0
+            for round_no in range(settings.max_tool_rounds + 1):
                 try:
-                    raw=json.loads(c.function.arguments)
-                    if not isinstance(raw,dict): raise ValueError('object expected')
-                    if name=='request_clarification':
-                        parsed=TOOLS[name].schema.model_validate(raw)
-                        if parsed.target not in names-{'request_clarification'} or parsed.field not in TOOLS[parsed.target].schema.model_fields:
-                            raise ValueError('invalid clarification target')
-                    else:
-                        try: TOOLS[name].schema.model_validate(raw)
-                        except ValidationError:
-                            if not missing_slot(name,raw): raise
-                except (ValueError,TypeError,ValidationError): raise LLMError('Модель передала некорректные параметры инструмента.',fallback=True)
-                calls.append({'id':c.id,'type':'function','function':{'name':name,'arguments':c.function.arguments}})
-            if workflow_tool and len(calls)>1: raise LLMError('Комплексный сценарий выполняется одним вызовом.',fallback=True)
-            if workflow_tool=='get_weather' and calls and calls[0]['function']['name']=='get_weather':
-                from datetime import timedelta
-                day=datetime.now(ZoneInfo(family.timezone)).date()+timedelta(days=int('завтра' in text.casefold()))
-                calls[0]['function']['arguments']=json.dumps({'day':day.isoformat()})
-            if len({c['id'] for c in calls})!=len(calls): raise LLMError('Повторяющиеся ID вызовов.',fallback=True)
-            return calls
+                    with obs.phase('model_round'):
+                        msg = await self.llm.chat(list(messages), model=settings.agent_model, tools=tools,
+                                                  max_tokens=settings.agent_output_tokens)
+                except LLMError as exc:
+                    return await self._finish_loop(server, results, reason=str(exc))
+                if not msg.tool_calls:
+                    if goals is not None and not any(n in goals and o['status'] in ('success', 'queued') for n, o in results):
+                        # Saved plans must not mark a step complete merely because the model says so.
+                        answer, status = await self._finish_loop(server, results, msg.content)
+                        return answer, 'waiting' if status == 'completed' else status
+                    return await self._finish_loop(server, results, msg.content)
+                if round_no == settings.max_tool_rounds or calls >= settings.max_tool_calls:
+                    break
+                messages.append({'role': 'assistant', 'content': msg.content or '',
+                                 'tool_calls': [c.model_dump() for c in msg.tool_calls]})
+                async for call, outcome in self._tool_results(client, msg.tool_calls, names, settings.max_tool_calls - calls):
+                    name = call.function.name
+                    calls += 1
+                    results.append((name, outcome))
+                    if name not in drafts.CONTROL_TOOLS and outcome['status'] in ('success', 'queued', 'partial') and outcome.get('data') is not None:
+                        server.results.append((name, outcome['data']))
+                    messages.append({'role': 'tool', 'tool_call_id': call.id,
+                                     'content': json.dumps(outcome, ensure_ascii=False, default=str, separators=(',', ':'))})
+                    if name == 'defer_request' and outcome['status'] == 'clarification_required':
+                        return await self._finish_loop(server, results, confirmation=outcome['message'])
+                    if outcome['status'] == 'confirmation_required':
+                        # Stop before further writes. Neither a model nor a different tool can approve it.
+                        if outcome.get('message'):
+                            return await self._finish_loop(server, results, confirmation=outcome['message'])
+                        if outcome.get('data'):
+                            return await self._finish_loop(server, results, confirmation='Ожидается согласование.')
+                        return await self._finish_loop(server, results, confirmation='Действие требует подтверждения.')
+            return await self._finish_loop(server, results, reason='Достигнут лимит шагов. Остальные действия не подтверждены.')
 
-        async def model(state):
-            nonlocal last_reason, completed
-            if state['rounds']>=settings.max_tool_rounds:
-                last_reason='Достигнут лимит раундов. Остальные действия не подтверждены.'
-                return {'pending':[],'answer':'','next_node':'end'}
-            groups=[state['active_group']] if state['supervised'] and state['active_group'] else state['groups']; model_name=state['model_name']
-            defs=allowed_defs(groups,state['read_only'])
-            prompt=agent_prompt(user.role,groups,context,state['supervised'])
-            messages=[{'role':'system','content':prompt}]+state['messages']
-            if state['supervised']: messages.append({'role':'user','content':json.dumps({'supervisor_task':state['instruction']},ensure_ascii=False)})
-            try:
-                msg=await self.llm.chat(messages,model=model_name,tools=defs,max_tokens=response_limit(settings,await self.llm.budget_mode()))
-                calls=parse_calls(msg,defs)
-                if model_name==settings.router_model and state['needs_tools'] and not calls and len(outcomes)==state['handoff_start']:
-                    raise LLMError('Маленькая модель не вызвала инструмент.',fallback=True)
-            except LLMError as exc:
-                if model_name==settings.agent_model or not exc.fallback: raise
-                model_name=settings.agent_model
-                # Expand role-authorized scope only on fallback, keep committed results.
-                groups=groups if state['supervised'] else ['family','calendar','tutor']; defs=allowed_defs(groups,state['read_only'])
-                messages=[{'role':'system','content':agent_prompt(user.role,groups,context,state['supervised'])+'\nНе повторяй выполненные операции.'}]+state['messages']
-                if state['supervised']: messages.append({'role':'user','content':json.dumps({'supervisor_task':state['instruction']},ensure_ascii=False)})
-                msg=await self.llm.chat(messages,model=model_name,tools=defs,max_tokens=response_limit(settings,await self.llm.budget_mode()))
-                calls=parse_calls(msg,defs)
-            if not calls:
-                if state['supervised']:
-                    return {'pending':[],'answer':msg.content or '', 'model_name':model_name,'next_node':'supervise'}
-                completed=True
-                return {'pending':[],'answer':msg.content or 'Уточните запрос, пожалуйста.','model_name':model_name,'groups':groups,'next_node':'end'}
-            if len(calls)+used>settings.max_tool_calls:
-                last_reason='Достигнут лимит инструментов. Остальные действия не подтверждены.'
-                return {'pending':[],'answer':'','next_node':'end'}
-            return {'messages':state['messages']+[{'role':'assistant','content':msg.content or '', 'tool_calls':calls}],
-                'pending':calls,'rounds':state['rounds']+1,'model_name':model_name,'groups':state['groups'] if state['supervised'] else groups,'next_node':'model'}
+    async def _tool_results(self, client, calls, names, remaining):
+        """Preserve model order; only adjacent, independent reads overlap.
 
-        async def execute_one(call,block_write=False,small_tutor=False):
-            name=call['function']['name']; tool=TOOLS[name]; args=None; forced=None; query=''
-            preparing=False
-            obs.event('tool.selected', tool=name, status='proposed')
+        Each ToolServer.execute opens its own DB transaction. A serial call is a
+        barrier; yielding it before the next batch preserves confirmation stops.
+        """
+        async def execute(call):
+            name = call.function.name
             try:
-                raw=json.loads(call['function']['arguments'])
-                if name=='request_clarification':
-                    c=tool.schema.model_validate(raw)
-                    name=c.target; tool=TOOLS[name]; raw=c.arguments; forced=c.field; query=c.query
-                # Preserve canonical fingerprints for valid args; missing values are handled by state.
-                try: args=tool.schema.model_validate(raw).model_dump(mode='json')
-                except ValidationError: args=raw
-                fingerprint=stable_id(name,args,forced) if forced else stable_id(name,args)
-                logical_read=name in READ_ONLY or name=='get_tasks'
-                signature=stable_id(fingerprint,write_version) if logical_read else fingerprint
-                if signature in seen: raise DomainError('Повторный вызов инструмента остановлен.','conflict')
-                seen.add(signature)
-                if fingerprint in deferred: deferred.pop(fingerprint)
-                elif not logical_read:
-                    same_tool=[k for k,v in deferred.items() if v==name]
-                    if len(same_tool)==1: deferred.pop(same_tool[0])
-                if block_write and not logical_read: raise DomainError('Запись остановлена после ошибки предыдущего шага.','conflict')
-                async with self.sessions.begin() as s:
-                    actor=await s.get(User,user.id); f=await s.get(Family,actor.family_id) if actor else None
-                    if not actor or not f or actor.family_id!=family.id or actor.role!=user.role:
-                        raise DomainError('Доступ изменился. Повторите вход.','forbidden')
-                    svc=Services(s,actor,f,settings.task_recovery_days)
-                    preparing=True
-                    pending,validated=await self.flows.prepare(svc,name,args,forced,query,small_tutor=small_tutor)
-                    if pending:
-                        async def saved(): return pending
-                        return name,await self.journal.mutate(s,rid,name,{'args':args,'clarify':forced},saved)
-                    args=validated
-                    async def perform():
-                        token=simple_tutor_context.set(small_tutor and tool.group=='tutor')
-                        try: result=await self.registry.execute(svc,name,args)
-                        finally: simple_tutor_context.reset(token)
-                        if not isinstance(result,(dict,list)) or isinstance(result,dict) and 'error' in result:
-                            raise DomainError('Инструмент не вернул подтвержденный результат.')
-                        if isinstance(result,dict) and result.get('pending_approval'):
-                            await self.flows.waiting_parent(svc,name,args,result)
-                        return result
-                    if logical_read: result=await perform()
-                    else: result=await self.journal.mutate(s,rid,name,args,perform)
-                return name,result
+                args = json.loads(call.function.arguments)
+                if not isinstance(args, dict) or name not in names:
+                    raise ValueError()
+                with obs.phase('mcp_call'):
+                    return await client.call(name, args)
+            except (ValueError, TypeError):
+                return {'status': 'validation_error', 'message': 'Недоступный инструмент или неверные аргументы.'}
             except DomainError as exc:
-                if not preparing:
-                    obs.TOOLS.labels(name,'rejected').inc(); obs.ERRORS.labels('tool').inc()
-                    obs.event('tool.failed', tool=name,status='preflight')
-                return name,{'error':str(exc),'error_status':exc.code}
-            except (ValidationError,ValueError,TypeError):
-                if not preparing:
-                    obs.TOOLS.labels(name,'rejected').inc(); obs.ERRORS.labels('tool').inc()
-                    obs.event('tool.failed', tool=name,status='preflight')
-                return name,{'error':'Некорректные параметры. Уточните запрос.','error_status':'validation_error'}
-            except Exception:
-                if args is not None and name not in READ_ONLY and name!='get_tasks':
-                    try:
-                        prior=await self.journal.find(rid,name,args)
-                        if prior is not None: return name,prior
-                    except Exception: pass
-                return name,{'error':'Результат не подтвержден сервисом. Проверьте данные перед повтором.'}
+                return {'status': exc.code, 'message': str(exc)}
 
-        async def execute(state):
-            nonlocal failures,write_attempted,used,write_version,completed,waiting,waiting_reason
-            pending=state['pending']; names=[c['function']['name'] for c in pending]
-            # Never mix reads and writes in a parallel batch. A later model round sees all results.
-            batch=pending if can_parallel(names) and not any(n=='get_reports' or missing_slot(n,json.loads(c['function']['arguments'])) for n,c in zip(names,pending)) else pending[:1]
-            # For mixed batches, writes following reads in that same LLM response cannot depend
-            # on their results. Require a new model round before the write.
-            batch_names=[c['function']['name'] for c in batch]
-            original_calls=next(m['tool_calls'] for m in reversed(state['messages']) if m['role']=='assistant' and 'tool_calls' in m)
-            mixed=any(c['function']['name'] in READ_ONLY or c['function']['name']=='get_tasks' for c in original_calls)
-            write_attempted |= any(n not in READ_ONLY and n!='get_tasks' for n in batch_names)
-            for n in batch_names:
-                group=TOOLS[n].group
-                if group=='control': continue
-                if group not in details['agents']: details['agents'].append(group)
-            async def one(call):
-                name=call['function']['name']
-                if mixed and (name not in READ_ONLY and name not in ('get_tasks','request_clarification')):
-                    # No side effects on guessed inputs from a sibling read. Let model replan.
-                    raw=json.loads(call['function']['arguments'])
-                    try: raw=TOOLS[name].schema.model_validate(raw).model_dump(mode='json')
-                    except ValidationError: pass
-                    deferred[stable_id(name,raw)]=name
-                    return name,{'deferred':True,'message':'Сначала получи результаты чтения, затем вызови запись отдельным раундом.'}
-                simple = (handoffs[-1]['complexity']=='simple' if state['supervised'] and handoffs
-                          else details.get('route',{}).get('complexity')=='simple')
-                return await execute_one(call,failures,simple)
-            if len(batch)>1:
-                # Separate sessions; cap per-request parallelism to avoid pool starvation.
-                results=[]
-                for i in range(0,len(batch),2): results.extend(await asyncio.gather(*(one(c) for c in batch[i:i+2])))
-            else: results=[await one(batch[0])]
-            used+=len(batch); details['tool_calls']=used
-            for n,r in results:
-                step_status='deferred' if isinstance(r,dict) and r.get('deferred') else result_contract(r).status
-                if n=='get_school_plan' and isinstance(r,dict) and r.get('unavailable'): step_status='partial'
-                if TOOLS[n].group not in details['agents']: details['agents'].append(TOOLS[n].group)
-                details.setdefault('steps',[]).append({'agent':TOOLS[n].group,'tool':n,'status':step_status})
-                if step_status=='success' and n not in READ_ONLY and n!='get_tasks': write_version+=1
-                if step_status in ('deferred','partial'):
-                    obs.event('tool.selected', tool=n, status=step_status)
-            outcomes.extend((n,r) for n,r in results if not (isinstance(r,dict) and r.get('deferred')))
-            failures |= any(result_contract(r).status in ('validation_error','forbidden','not_found','conflict','error') and not (isinstance(r,dict) and r.get('deferred')) for _,r in results)
-            failures |= any(n=='get_school_plan' and isinstance(r,dict) and bool(r.get('unavailable')) for n,r in results)
-            messages=state['messages']+[{'role':'tool','tool_call_id':c['id'],'content':json.dumps(result_contract(r).model_dump(exclude_none=True),ensure_ascii=False,default=str)} for c,(_,r) in zip(batch,results)]
-            if any(result_contract(r).status in ('clarification_required','confirmation_required') for _,r in results):
-                waiting=True
-                waiting_reason='Ожидается решение родителя.' if any(isinstance(r,dict) and r.get('pending_approval') for _,r in results) else 'Продолжу сохраненное действие после ответа.'
-                if state['supervised'] or len(pending)>len(batch) or deferred:
-                    waiting_reason+=' Другие незавершенные шаги автоматически не выполняются.'
-                return {'messages':messages,'pending':[],'next_node':'end','answer':''}
-            # A standalone simple tutoring action already returns a complete lesson/assessment.
-            # Render its durable receipt, avoiding another model call that cannot add facts.
-            if (workflow_tool and (workflow_tool not in READ_ONLY or workflow_tool=='get_weather') and batch_names==[workflow_tool]
-                and not failures and not deferred):
-                completed=True
-                return {'messages':messages,'pending':[],'next_node':'end','answer':''}
-            if (not state['supervised'] and state['groups']==['tutor'] and
-                details.get('route',{}).get('complexity')=='simple' and len(pending)==len(batch)==1
-                and batch_names[0] in ('explain_homework_topic','evaluate_control_answers')
-                and not failures and not deferred):
-                completed=True
-                return {'messages':messages,'pending':[],'next_node':'end','answer':''}
-            return {'messages':messages,'pending':pending[len(batch):],'next_node':'model'}
+        # Resume is a context barrier: do not execute arguments invented before
+        # the model has seen the saved goal and committed receipts.
+        if len(calls) > 1 and any(c.function.name == 'resume_request' for c in calls):
+            for call in calls:
+                yield call, {'status': 'deferred', 'message': 'Вызовите resume_request отдельно, затем оцените результат.'}
+            return
+        i = 0
+        blocked = False
+        while i < len(calls):
+            call = calls[i]
+            if i >= remaining:
+                yield call, {'status': 'error', 'message': 'Лимит инструментов исчерпан.'}
+                i += 1
+                continue
+            # Two reads per request, bounded by the existing agent concurrency.
+            # Unknown or serial calls never enter the parallel batch.
+            if (i + 1 < min(len(calls), remaining) and call.function.name in PARALLEL_READS & names
+                    and calls[i + 1].function.name in PARALLEL_READS & names):
+                batch = calls[i:i + 2]
+                # Open the shared SDK session in the parent task, not a short-lived reader task.
+                try:
+                    await client.connect()
+                except Exception:
+                    # No operation was dispatched; do not retry an uncertain call.
+                    blocked = True
+                    for item in batch:
+                        yield item, {'status': 'error', 'message': 'Операция не подтверждена: ошибка MCP.'}
+                else:
+                    outcomes = await asyncio.gather(*(execute(item) for item in batch))
+                    for item, outcome in zip(batch, outcomes):
+                        blocked |= outcome['status'] not in ('success', 'queued')
+                        yield item, outcome
+                i += 2
+            else:
+                if blocked and call.function.name not in PARALLEL_READS:
+                    outcome = {'status': 'error', 'message': 'Следующее действие не выполнено: сначала обработайте ошибку предыдущего инструмента.'}
+                else:
+                    outcome = await execute(call)
+                blocked |= outcome['status'] not in ('success', 'queued')
+                yield call, outcome
+                i += 1
 
-        def dispatch(state):
-            if not state['pending']: return state['next_node']
-            names=[c['function']['name'] for c in state['pending']]
-            if len(names)>1 and can_parallel(names) and not any(n=='get_reports' for n in names): return 'parallel_read'
-            return TOOLS[names[0]].group
-        def after(state): return dispatch(state)
-        graph=StateGraph(State); graph.add_node('router',route_request); graph.add_node('model',model); graph.add_node('supervise',supervise)
-        for group in ('family','calendar','tutor','parallel_read','control'): graph.add_node(group,execute)
-        mapping={'family':'family','calendar':'calendar','tutor':'tutor','parallel_read':'parallel_read','control':'control','end':END,'model':'model','supervise':'supervise'}
-        graph.add_edge(START,'router'); graph.add_conditional_edges('router',lambda s:s['next_node'],mapping); graph.add_conditional_edges('supervise',lambda s:s['next_node'],mapping); graph.add_conditional_edges('model',dispatch,mapping)
-        for group in ('family','calendar','tutor','parallel_read','control'): graph.add_conditional_edges(group,after,mapping)
-        result=await graph.compile().ainvoke({'messages':initial,'pending':[],'rounds':0,'answer':'','groups':[],'model_name':'','needs_tools':False,'supervised':False,'active_group':'','instruction':'','next_node':'model','handoff_start':0,'read_only':False},config={'recursion_limit':settings.max_tool_calls*2+settings.max_tool_rounds*4+10})
-        committed=await self.journal.receipts(rid)
-        if waiting:
-            return receipt_answer(outcomes,waiting_reason),'waiting'
-        if failures or not completed or deferred:
-            return receipt_answer(outcomes,last_reason or 'Часть действий не выполнена или не подтверждена.'), 'partial' if committed or any(not isinstance(r,dict) or 'error' not in r for _,r in outcomes) else 'failed'
-        if result['needs_tools'] and not outcomes:
-            return 'Не получено подтверждение ни одного инструмента. Уточните запрос: какое действие, дата, время или объект нужны?', 'failed'
-        if write_attempted:
-            # Only durable tool receipts can assert write success; don't trust free-form claims.
-            if not committed: return 'Изменения не подтверждены. Уточните запрос и повторите.', 'failed'
-            return receipt_answer(outcomes), 'completed'
-        if (workflow_tool=='get_school_plan' and not result['answer']) or (len(outcomes)==1 and outcomes[0][0] in ('get_weather','get_children','get_parents','get_shopping_list')):
-            return receipt_answer(outcomes),'completed'
-        if outcomes and outcomes[-1][0]=='get_shopping_list' and all(n in ('get_parents','get_shopping_list') for n,_ in outcomes):
-            return receipt_answer(outcomes),'completed'
-        return result['answer'],'completed'
+    async def _finish_loop(self, server, results, content=None, *, reason=None, confirmation=None):
+        """The model writes prose; tool outcomes remain the authority on side effects."""
+        secrets = model_secrets(self.llm.settings)
+        answer = redact_text((content or '').strip(), secrets)
+        # Only trusted rendering may issue Telegram control markers, not model prose.
+        answer = re.sub(r'\[\[(?:invite|study):[^\]\n]*\]\]|/(?:study_ready|study_resume|plan_resume|plan_cancel|plan_skip|plan_answer)\s+[0-9a-f]{1,32}(?: today\b)?', '', answer).strip()
+        writes, reads, failures = [], [], []
+        special = False
+        waiting = bool(confirmation)
+        partial = bool(reason)
+        blocked_resume = False
+        for name, outcome in results:
+            status, data = outcome['status'], outcome.get('data')
+            if status == 'deferred':
+                blocked_resume = True
+                continue
+            if name == 'resume_request' and status == 'success':
+                blocked_resume = False
+                continue
+            if status in ('success', 'queued', 'partial', 'confirmation_required'):
+                if data is not None and not (status == 'confirmation_required' and outcome.get('message')):
+                    if name not in READ_ONLY:
+                        writes.append((name, data))
+                    elif name not in ('get_current_context', 'telegram_get_history'):
+                        reads.append((name, data))
+                if status in ('queued', 'partial', 'confirmation_required'):
+                    special = True
+                if status == 'partial':
+                    partial = True
+                if status == 'confirmation_required':
+                    waiting = True
+            else:
+                failures.append(outcome.get('message') or 'Операция не подтверждена.')
+                if status == 'clarification_required':
+                    waiting = True
+                else:
+                    partial = True
+            if name in ('discard_request', 'create_invitation', 'telegram_message_status', 'get_pending_questions',
+                        'explain_homework_topic', 'prepare_diary_lesson') or name.startswith('study_'):
+                special = True
+        if blocked_resume:
+            failures.append('Продолжение просьбы не подтверждено. Повторите уточнение.')
+            partial = True
+        if reason or failures or confirmation or any(n == 'create_invitation' for n, _ in writes):
+            # Recover committed writes even if the tool transport lost its reply. Invitation tickets
+            # may reach Telegram only from the durable journal, never from model/tool prose.
+            writes = [(n, d) for n, d in writes if n != 'create_invitation']
+            for name, data in await self.journal.receipts(server.rid):
+                if name in READ_ONLY or name in drafts.CONTROL_TOOLS or name == 'dialog_action':
+                    continue
+                entry = (name, data if name == 'create_invitation' else redact_data(data, secrets))
+                if entry not in writes:
+                    writes.append(entry)
+        if any(n in ('shopping_batch', 'add_shopping_items', 'add_to_shopping_list', 'change_shopping_item') for n, _ in writes):
+            # Pre-mutation shopping snapshots are not current state.
+            reads = [(n, d) for n, d in reads if n != 'get_shopping_list']
+        def unique(entries):
+            return list({json.dumps([n,d],ensure_ascii=False,sort_keys=True,default=str):(n,d) for n,d in entries}.values())
+        status = 'waiting' if waiting else 'partial' if partial else 'completed'
+        still_pending = await drafts.finish(server, status)
+        if still_pending and status == 'completed':
+            status = 'waiting'
+            answer = (answer + '\n\nПросьба сохранена; новых действий не подтверждено.').strip()
+        if special or failures or reason or confirmation or not answer:
+            # Do not let prose turn a queued, failed, unconfirmed or partial action into success.
+            notes = '\n'.join(dict.fromkeys([*failures, *([confirmation] if confirmation else []), *([reason] if reason else [])]))
+            if not notes and not reads and not writes:
+                notes = 'Не удалось сформировать ответ. Повторите запрос.'
+                status = 'partial'
+            if still_pending and status == 'partial':
+                notes = (notes + '\n\nНезавершённая просьба сохранена. Напишите «Продолжить».').strip()
+            return receipt_answer(unique(reads + writes), notes), status
+        if writes:
+            # Ordinary successful writes may have a useful natural-language answer or follow-up.
+            # The separate receipt is generated from actual tool results, not the model's claims.
+            receipt = receipt_answer(unique(writes))
+            if answer == receipt or answer.casefold().rstrip('.!') in ('готово', 'выполнено', 'ок', 'хорошо'):
+                return receipt, status
+            return answer + '\n\nПодтверждено сервером:\n' + receipt, status
+        return answer, status

@@ -68,10 +68,13 @@ async def school_plan(svc, day, child_id=None, *, include_homework=True, provide
             return default
 
     async def forecast(city):
-        try: return await weather(city,day)
+        try:
+            value = await weather(city,day)
         except (DomainError,OSError,TimeoutError):
+            value = None
+        if value is None:
             result['unavailable'].append('Погода')
-            return None
+        return value
 
     # SQLAlchemy sessions cannot be used concurrently. The independent HTTP request
     # overlaps the sequential database reads, without sharing their transaction.
@@ -92,27 +95,34 @@ async def school_plan(svc, day, child_id=None, *, include_homework=True, provide
 
 
 def format_plan(plan):
-    lines=['🐰 План на '+plan['day']]
+    blocks=['🛰️ План на '+plan['day']]
+
     def events(rows):
         return [f"• {x['time'][11:16]} — {x['title']} ({x['source']})" for x in sorted(rows,key=lambda x:x['time'])]
-    for child in plan['children']:
-        lines.append(child['child']+':')
-        lines.extend(events(child['lessons']+child['events']) or ['Уроки и личные события: нет доступных записей.'])
-        if 'homework' in child:
-            lines.append('Домашние задания:')
-            lines.extend([f"• {x['subject']}: {x['task']}" for x in child['homework'] if 'task' in x] or ['Нет доступных записей.'])
-        if 'homework' in child and child['lessons']:
-            subjects=list(dict.fromkeys(x['title'] for x in child['lessons']))
-            lines.append('Подготовь учебные материалы по предметам: '+', '.join(subjects)+'.')
-        lines.append('Поручения:')
-        lines.extend([f"• {x['due'][:16].replace('T',' ')} — {x['description']}"+(' (просрочено)' if x['overdue'] else '') for x in child['tasks']] or ['Нет доступных записей.'])
-    lines.append('Семейные события:')
-    lines.extend(events(plan['family_events']) or ['Нет доступных записей.'])
+
     if w:=plan['weather']:
         temps=[str(x) for x in (w.get('min_c'),w.get('max_c')) if x is not None]
-        lines.insert(1,'Погода: '+('…'.join(temps)+' °C. ' if temps else '')+w.get('clothes',''))
-    if plan['unavailable']: lines.insert(1,'Не удалось получить: '+', '.join(plan['unavailable'])+'. План неполный.')
-    return '\n'.join(lines)
+        blocks.append('🌤 Погода\n'+('…'.join(temps)+' °C. ' if temps else '')+w.get('clothes',''))
+    if plan['unavailable']:
+        blocks.append('План неполный. Не удалось проверить: '+', '.join(plan['unavailable'])+'.')
+    for child in plan['children']:
+        lines=[child['child']+':']
+        schedule=events(child['lessons']+child['events'])
+        homework=[f"• {x['subject']} — {x['task']}" for x in child.get('homework',[]) if 'task' in x]
+        tasks=[f"• {x['due'][:16].replace('T',' ') if x['overdue'] else x['due'][11:16]} — {x['description']}"
+               +(' (просрочено)' if x['overdue'] else '') for x in child['tasks']]
+        for heading,items in (('Уроки и личные события',schedule),('Домашние задания',homework),('Поручения',tasks)):
+            if items:
+                lines.extend([heading,*items])
+        if not (schedule or homework or tasks):
+            lines.append('В доступных данных на этот день пока пусто.')
+        elif 'homework' in child and child['lessons']:
+            subjects=list(dict.fromkeys(x['title'] for x in child['lessons']))
+            lines.append('К урокам пригодятся материалы по предметам: '+', '.join(subjects)+'.')
+        blocks.append('\n'.join(lines))
+    if plan['family_events']:
+        blocks.append('\n'.join(['📅 Семейные события',*events(plan['family_events'])]))
+    return '\n\n'.join(blocks)
 
 
 async def lesson_end(svc, day, child_id, provider_factory=None):
@@ -150,7 +160,6 @@ async def prepare_lesson(svc,tutor,day,subject,homework_id=None,count=3,provider
     require(rows,'Домашнее задание по этому предмету не найдено.','not_found')
     require(len(rows)==1,'Выберите домашнее задание.','clarification_required')
     item=rows[0]
-    # First extract the actual theme, then the existing tutor searches RAG and
-    # conducts the saved learning session at the student's grade.
-    topic=await tutor.diary_topic(item['subject'],item['task'])
-    return await tutor.lesson(svc,topic,item['subject'],count,homework_context=item['task'])
+    # One structured generation extracts the theme and produces the lesson.
+    # Retrieval uses the authorized original diary text, not an extra LLM call.
+    return await tutor.lesson(svc,item['task'],item['subject'],count,infer_topic=True)

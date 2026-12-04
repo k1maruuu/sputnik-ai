@@ -1,8 +1,8 @@
 {
   "uid": "zaychik-stage10",
-  "title": "Zaychik \u2014 Observability",
+  "title": "Спутник — мониторинг",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "15s",
   "time": {
     "from": "now-1h",
@@ -314,6 +314,160 @@
           "refId": "A",
           "expr": "up{job=\"zaychik\"}",
           "legendFormat": "__auto"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "Agent phases p95 (seconds)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "zaychik-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, phase) (rate(zaychik_agent_phase_seconds_bucket[5m])))",
+          "legendFormat": "{{phase}}"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "title": "Model queue p95 (seconds)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "zaychik-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, endpoint) (rate(zaychik_llm_queue_seconds_bucket[5m])))",
+          "legendFormat": "{{endpoint}}"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "title": "PostgreSQL checked-out connections",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 64,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "zaychik-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pool) (zaychik_db_checked_out)",
+          "legendFormat": "{{pool}}"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "title": "Model attempts per agent request p95",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 64,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "zaychik-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(zaychik_agent_llm_attempts_bucket[5m])))",
+          "legendFormat": "__auto"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "title": "Reported input/output tokens per minute",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 72,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "zaychik-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model, part) (increase(zaychik_llm_token_parts_total[5m])) / 5",
+          "legendFormat": "{{model}} / {{part}}"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "title": "Chat context p95 (characters, not tokens)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 72,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "zaychik-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(zaychik_llm_context_chars_bucket[5m])))",
+          "legendFormat": "__auto"
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "title": "Weather request p95 (seconds)",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 80,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "zaychik-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, status) (rate(zaychik_weather_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{status}}"
         }
       ]
     }

@@ -9,7 +9,6 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy.dialects import postgresql
 
-from app.agent.clarification import missing_slot, parse_slot
 from app.agent.state import Flows
 from app.agent.tools import Registry, TOOLS
 from app.config import Settings
@@ -42,9 +41,8 @@ def test_new_tool_validation(name,args):
 
 
 def test_new_slots_and_defaults():
-    assert missing_slot('save_diary_lesson',{'day':'2026-12-03','subject':'Математика','clock':'08:30'})=='end_clock'
-    assert parse_slot('end_clock','9:15',date(2026,12,2))[0]=='09:15'
-    assert parse_slot('titles','Молоко, хлеб',date(2026,12,2))[0]==['Молоко','хлеб']
+    with pytest.raises(ValidationError):
+        TOOLS['save_diary_lesson'].schema.model_validate({'day':'2026-12-03','subject':'Математика','clock':'08:30'})
     assert TOOLS['create_calendar_event'].schema.model_validate({'title':'Тест','starts_at':'2026-12-03T09:00'}).reminder_minutes==30
     assert Settings(_env_file=None).task_recovery_days==14
     with pytest.raises(ValidationError): Settings(_env_file=None,task_recovery_days=91)
@@ -126,8 +124,8 @@ async def test_duplicate_shopping_requires_human_confirmation():
     svc.s.add_all.assert_not_called()
     flows=Flows(None,Settings(_env_file=None),Registry(None,None),None)
     flows.lock_user=AsyncMock(); flows.create=AsyncMock(side_effect=lambda svc,status,payload,ttl:SimpleNamespace(status=status,payload=payload,id='a'*32))
-    result,args=await flows.prepare(svc,'add_shopping_items',{'titles':['молоко','сыр']})
-    assert args is None and result['flow_status']=='confirmation_required' and 'МОЛОКО' in result['message']
+    digest,message=await flows.snapshot(svc,'add_shopping_items',{'titles':['молоко','сыр']})
+    assert digest and 'МОЛОКО' in message
     svc.s.add_all.assert_not_called()
 
 
@@ -174,7 +172,7 @@ async def test_weather_api_success_and_failure(monkeypatch):
     result=await weather('Якутск','2026-12-03')
     assert result['wind_kmh']==40 and result['feels_min_c']==-35 and 'latitude' not in result
     monkeypatch.setattr('app.integrations.weather.httpx.AsyncClient',lambda **kw:client(transport=httpx.MockTransport(lambda r:httpx.Response(503)),**kw))
-    with pytest.raises(DomainError,match='временно недоступен'): await weather('Якутск','2026-12-03')
+    with pytest.raises(DomainError,match='Погодная станция пока не отвечает'): await weather('Якутск','2026-12-03')
 
 
 async def test_delivery_retry_then_no_duplicate_on_next_tick(monkeypatch):

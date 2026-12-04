@@ -53,7 +53,7 @@ async def test_agent_journal_atomic_replay_and_recovery():
         # Simulate crash before final model answer: a fresh process sees the committed receipt.
         async with sessions() as s: assert (await s.get(AgentRequest,rid)).answer is None
         assert await j.receipts(rid)==[('create_calendar_event',result)]
-        pytest.importorskip('langgraph')
+
         from app.agent.graph import Agent
         from app.config import Settings
         llm=SimpleNamespace(settings=Settings(_env_file=None),chat=AsyncMock(),json=AsyncMock())

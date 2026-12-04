@@ -49,8 +49,8 @@ jobs:
         run: sh scripts/check_recovery.sh
       - name: Build Docker image and check FFmpeg
         run: |
-          docker build --tag zaychik:ci .
-          docker run --rm zaychik:ci ffmpeg -version
+          docker build --tag sputnik-ai:ci .
+          docker run --rm sputnik-ai:ci ffmpeg -version
       - name: Acceptance artifacts
         if: always()
         uses: actions/upload-artifact@v4

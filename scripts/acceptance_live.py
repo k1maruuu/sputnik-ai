@@ -16,7 +16,7 @@ async def fresh_quota(llm, min_tokens, min_requests):
 
 
 async def run(audio=False, min_tokens=10000):
-    settings = Settings(llm_retries=0, large_model_enabled=False, agent_max_llm_requests=10)
+    settings = Settings(llm_retries=0, agent_max_llm_requests=10)
     if not settings.team_key.get_secret_value():
         print("BLOCKED: TEAM_KEY missing")
         return 2
@@ -27,7 +27,7 @@ async def run(audio=False, min_tokens=10000):
     failed = False
     try:
         probes = []
-        for model in dict.fromkeys([settings.router_model, settings.agent_model]):
+        for model in [settings.agent_model]:
             probes.append((f"{model} tool round-trip", 2, lambda m=model: round_trip(llm, m)))
             probes.append((f"{model} clarification", 1, lambda m=model: clarification_probe(llm, m)))
 

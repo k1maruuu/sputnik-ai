@@ -70,9 +70,9 @@ async def test_full_tool_roundtrip_and_quota_cache():
         return httpx.Response(200,json=completion({'content':'ZAYCHIK_4827'}))
     llm=LLM(settings(),transport=httpx.MockTransport(respond))
     try:
-        await round_trip(llm,llm.settings.router_model)
+        await round_trip(llm,llm.settings.agent_model)
         assert len(requests)==2 and len(quota_calls)==1
-        assert all(r['model']==llm.settings.router_model for r in requests)
+        assert all(r['model']==llm.settings.agent_model for r in requests)
     finally: await llm.client.aclose()
 
 
@@ -112,7 +112,7 @@ async def test_real_domain_schema_probe_no_database():
         return httpx.Response(200,json=completion({'content':'DEMO_MARKER'}))
     llm=LLM(settings(),transport=httpx.MockTransport(respond))
     try:
-        await domain_probe(llm,llm.settings.router_model,'get_calendar_events','test',{'day':'2030-01-02','calendar':'family'},{'probe_marker':'DEMO_MARKER'})
+        await domain_probe(llm,llm.settings.agent_model,'get_calendar_events','test',{'day':'2030-01-02','calendar':'family'},{'probe_marker':'DEMO_MARKER'})
         assert len(requests)==2
     finally: await llm.client.aclose()
 

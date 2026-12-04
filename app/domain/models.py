@@ -18,6 +18,7 @@ class User(Base):
     family_id: Mapped[int] = mapped_column(ForeignKey('families.id'), index=True)
     role: Mapped[str] = mapped_column(String(10))
     name: Mapped[str] = mapped_column(String(80))
+    profile_note: Mapped[str | None] = mapped_column(String(160), nullable=True)
     grade: Mapped[int | None] = mapped_column(Integer, nullable=True)
     selected_child: Mapped[str | None] = mapped_column(String(32), nullable=True)
     voice_reply: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -215,3 +216,14 @@ class Document(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class ChatMessage(Base):
+    __tablename__ = 'chat_messages'
+    __table_args__ = (UniqueConstraint('user_id', 'event_key'), Index('ix_chat_messages_user_id_id', 'user_id', 'id'))
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey('users.id', ondelete='CASCADE'))
+    family_id: Mapped[int] = mapped_column(ForeignKey('families.id', ondelete='CASCADE'))
+    event_key: Mapped[str] = mapped_column(String(100))
+    role: Mapped[str] = mapped_column(String(12))
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, server_default=func.now(), index=True)

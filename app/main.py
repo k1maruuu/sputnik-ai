@@ -9,14 +9,18 @@ import uvicorn
 from app.config import Settings
 from app.db import create_db
 from app.integrations.llm import LLM
+from app.integrations.weather import weather_client
 from app.integrations.rag import Rag
 from app.integrations.diary import PostgresDiaryProvider
 from app.domain.tutor import Tutor
 from app.agent.tools import Registry
+from app.agent.mcp import configure_mcp
 from app.agent.graph import Agent
 from app.agent.operations import purge_journal
 from app.agent.state import purge_flows
 from app.bot.handlers import build_router
+from app.bot.history import outgoing_history
+from app.agent.history import purge_history
 from app.scheduler import tick, purge_notifications
 from app.api import create_api
 from app import observability as obs
@@ -24,18 +28,24 @@ from app import observability as obs
 
 async def main():
     obs.configure_logging()
+    configure_mcp()  # Fail at startup if the required MCP SDK is missing.
     settings = Settings()
     if not settings.bot_token.get_secret_value() or not settings.team_key.get_secret_value():
         raise SystemExit('Set BOT_TOKEN and TEAM_KEY in .env')
     if settings.demo_mode and (len(settings.demo_access_code.get_secret_value()) < 12 or settings.demo_access_code.get_secret_value() == 'change-this-demo-code'):
         raise SystemExit('Set a unique DEMO_ACCESS_CODE of at least 12 characters or disable DEMO_MODE')
     engine, sessions = create_db(settings)
-    redis = Redis.from_url(settings.redis_url, decode_responses=True)
+    lock_engine, lock_sessions = create_db(settings, lock_only=True)
+    redis = Redis.from_url(settings.redis_url, decode_responses=True,
+                           max_connections=settings.redis_max_connections,
+                           socket_connect_timeout=settings.redis_socket_timeout,
+                           socket_timeout=settings.redis_socket_timeout)
     llm = LLM(settings)
     rag = Rag(llm)
     registry = Registry(PostgresDiaryProvider, Tutor(llm, rag), settings)
-    agent = Agent(llm, registry, sessions)
+    agent = Agent(llm, registry, sessions, lock_sessions=lock_sessions)
     bot = Bot(settings.bot_token.get_secret_value())
+    bot.session.middleware(outgoing_history(sessions, settings))
     dp = Dispatcher()
     drain = obs.Drain()
 
@@ -69,6 +79,7 @@ async def main():
 
     # The first tick restores missed occurrences and pending notifications from PostgreSQL.
     add_job(tick, 'notifications', [sessions, bot, settings.task_recovery_days, settings.notification_max_attempts], seconds=15, immediate=True)
+    add_job(purge_history, 'purge_history', [sessions, settings.chat_history_days], hours=1)
     add_job(purge_journal, 'purge_journal', [sessions, settings.operation_retention_days], hours=1)
     add_job(purge_flows, 'purge_flows', [sessions, settings.flow_retention_days], minutes=1, immediate=True)
     add_job(purge_notifications, 'purge_notifications', [sessions, settings.notification_retention_days], hours=1)
@@ -87,7 +98,12 @@ async def main():
         except NotImplementedError:
             pass  # Docker uses Linux; Ctrl-C cancels asyncio.run on Windows.
     try:
+        await weather_client.start()
         await asyncio.wait_for(bot.delete_webhook(drop_pending_updates=False), 15)
+        try:
+            await asyncio.wait_for(bot.delete_my_commands(),5)
+        except Exception:
+            obs.event('service.menu_update_failed')
         if stop.is_set(): return
         scheduler.start()
         api_task = asyncio.create_task(server.serve())
@@ -132,7 +148,7 @@ async def main():
                 api_task.cancel()
                 await asyncio.gather(api_task, return_exceptions=True)
         try:
-            results = await asyncio.wait_for(asyncio.gather(bot.session.close(), llm.client.aclose(), redis.aclose(), engine.dispose(), return_exceptions=True), 5)
+            results = await asyncio.wait_for(asyncio.gather(bot.session.close(), llm.client.aclose(), weather_client.close(), redis.aclose(), engine.dispose(), lock_engine.dispose(), return_exceptions=True), 5)
             if any(isinstance(result, BaseException) for result in results):
                 obs.event('service.failed', component='shutdown')
         except TimeoutError:

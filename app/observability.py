@@ -14,8 +14,15 @@ REQUESTS = Counter('zaychik_requests_total', 'Incoming Telegram updates', ['kind
 LLM_REQUESTS = Counter('zaychik_llm_requests_total', 'HTTP model attempts including retries', ['model', 'endpoint', 'status'])
 LLM_TOKENS = Counter('zaychik_llm_tokens_total', 'Reported total tokens only', ['model'])
 LLM_UNKNOWN = Counter('zaychik_llm_unknown_usage_total', 'Attempts without reported token usage', ['model'])
-LLM_DURATION = Histogram('zaychik_llm_request_duration_seconds', 'Model HTTP attempt duration including slot wait', ['model', 'endpoint'], buckets=(.1,.5,1,2,5,10,30,60,120,300))
+LLM_DURATION = Histogram('zaychik_llm_request_duration_seconds', 'Model HTTP attempt duration excluding queue and quota refresh', ['model', 'endpoint'], buckets=(.1,.5,1,2,5,10,30,60,120,300))
 AGENT_DURATION = Histogram('zaychik_agent_duration_seconds', 'Agent request duration', buckets=(.1,.5,1,2,5,10,30,60,120,300,600))
+DB_CHECKED_OUT = Gauge('zaychik_db_checked_out', 'Checked-out PostgreSQL connections by pool', ['pool'])
+AGENT_PHASE = Histogram('zaychik_agent_phase_seconds', 'Agent processing phase duration', ['phase'], buckets=(.005,.01,.05,.1,.25,.5,1,2,5,10,30,60,120,300))
+AGENT_LLM_ATTEMPTS = Histogram('zaychik_agent_llm_attempts', 'Metered model HTTP attempts per agent request', buckets=(0,1,2,3,4,5,8,12,18,30,60))
+LLM_CONTEXT_CHARS = Histogram('zaychik_llm_context_chars', 'Compact chat context characters before redaction, not tokens', buckets=(1000,4000,8000,16000,32000,64000,100000,200000))
+LLM_QUEUE = Histogram('zaychik_llm_queue_seconds', 'Wait for a model HTTP slot', ['endpoint'], buckets=(.001,.01,.05,.1,.5,1,2,5,10,30,60,120,300))
+LLM_TOKEN_PARTS = Counter('zaychik_llm_token_parts_total', 'Provider-reported input and output tokens', ['model','part'])
+WEATHER_DURATION = Histogram('zaychik_weather_duration_seconds', 'Weather lookup duration', ['status'])
 TOOLS = Counter('zaychik_tool_calls_total', 'Registry calls and rejected preflight checks', ['tool','status'])
 TOOL_DURATION = Histogram('zaychik_tool_duration_seconds', 'Registry execution duration', ['tool'], buckets=(.01,.1,.5,1,2,5,10,30,60,120,300))
 ERRORS = Counter('zaychik_errors_total', 'Technical or domain failures by component', ['component'])
@@ -28,7 +35,7 @@ QUOTA_AGE = Gauge('zaychik_quota_observed_timestamp_seconds', 'Unix timestamp of
 QUOTA_TOKENS.set(float('nan')); QUOTA_REQUESTS.set(float('nan')); QUOTA_AGE.set(float('nan'))
 
 log = logging.getLogger('app.observability')
-_EVENTS = frozenset('agent.started agent.clarification_required agent.confirmation_required agent.completed agent.failed llm.request llm.response llm.failed tool.selected tool.validated tool.executed tool.failed notification.sent notification.failed notification.cancelled scheduler.started scheduler.completed scheduler.failed service.started service.stopping service.stopped service.failed quota.unavailable quota.invalid_response quota.low llm.retry'.split())
+_EVENTS = frozenset('history.failed agent.started agent.clarification_required agent.confirmation_required agent.completed agent.failed llm.request llm.response llm.failed tool.selected tool.validated tool.executed tool.failed notification.sent notification.failed notification.cancelled scheduler.started scheduler.completed scheduler.failed service.started service.menu_update_failed service.stopping service.stopped service.failed quota.unavailable quota.invalid_response quota.low llm.retry'.split())
 _FIELDS = frozenset('request_id model endpoint status duration_ms tokens_used attempt tool component job'.split())
 
 
@@ -61,6 +68,15 @@ def configure_logging():
     for name in ('uvicorn','uvicorn.error','uvicorn.access'):
         logger = logging.getLogger(name)
         logger.handlers.clear(); logger.propagate = True
+
+
+@contextmanager
+def phase(name):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        AGENT_PHASE.labels(name).observe(time.monotonic() - started)
 
 
 @contextmanager

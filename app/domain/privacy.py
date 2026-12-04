@@ -16,7 +16,7 @@ async def deletion_scope(s, uid, mode):
         require(actor.role=='parent')
         require(not any(u.role=='parent' for u in others),'Сначала другие родители должны самостоятельно выйти из семьи.')
     elif actor.role=='parent' and others:
-        require(any(u.role=='parent' for u in others),'Последний родитель может удалить семью командой /delete_family.')
+        require(any(u.role=='parent' for u in others),'Если вы последний родитель, можно написать «Удали семью».')
     whole=mode=='family' or not others
     return f.id, [u.id for u in members], [u.id for u in members] if whole else [uid], whole
 
@@ -47,7 +47,8 @@ async def erase(s, uid, mode, expected_family, expected_members):
             Notification.recipient_id.in_(ids),Notification.subject_child_id.in_(ids),related(('task','done','confirm','task-comment','rework'),occurrence_ids),
             and_(kind=='task-comment',func.split_part(Notification.dedupe_key,':',3).in_(select(cast(TaskComment.id,String)).where(TaskComment.parent_id.in_(ids)))),
             related(('event',),event_ids),related(('event-change','event-change-result'),change_ids),
-            related(('homework',),homework_ids))))
+            related(('homework',),homework_ids),
+            and_(kind=='family-message',func.split_part(Notification.dedupe_key,':',2).in_([str(uid) for uid in ids])))))
         await s.execute(delete(Invite).where(Invite.family_id==fid,Invite.creator_id.in_(ids)))
     await s.execute(delete(TaskOccurrence).where(TaskOccurrence.task_id.in_(task_ids)))
     await s.execute(delete(EventChange).where(EventChange.id.in_(change_ids)))

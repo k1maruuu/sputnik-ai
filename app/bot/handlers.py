@@ -1,16 +1,22 @@
 import asyncio, io, json, secrets, hashlib, re
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime,timedelta
+from datetime import date,datetime,timedelta
 from zoneinfo import ZoneInfo
 from aiogram import Router, F
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandStart
 from aiogram.types import Message, BufferedInputFile, CallbackQuery, ForceReply
-from aiogram.utils.formatting import Bold, Code, Text, as_list
+from aiogram.utils.formatting import Bold, Text, as_list
 from sqlalchemy import select
 from app.bot import views
+from app.bot import phrases
+from app.bot.onboarding import Onboarding, NAME, NOTE, CODE, TOKEN, INVITE_LINK, NAME_PREFIX, RENAME_REQUEST, NOTE_REQUEST, invitation_screen, prompt_key
 from app.bot.keyboards import flow_keyboard, resume_keyboard, parse_flow_callback, ui_keyboard, study_keyboard, approval_keyboard
 from app.agent.state import prompt as flow_prompt
+from app.agent.mcp import confirmation_text
+from app.agent.history import clean, record
+from app.domain.models import ChatMessage, DialogFlow, AgentRequest, AgentOperation
+from sqlalchemy import delete, update
 from app.domain.models import User,Family,Task
 from app.domain.services import Accounts,Services,DomainError,require
 from app.integrations.weather import weather
@@ -19,9 +25,38 @@ from app.integrations.diary import seed_demo
 from app.integrations.rag import parse_metadata
 from app.domain.privacy import deletion_scope, erase
 from app.bot.security import SecurityMiddleware
-from app.security import redact_text, model_secrets
+from app.security import allow, redact_text, model_secrets
 
 MESSAGE_LIMIT = 3800
+PLAN_ACTION = re.compile(r'/(plan_resume|plan_cancel|plan_skip|plan_answer) ([0-9a-f]{32})( today\b)?')
+PLAN_LABELS = {
+    'plan_resume':'Продолжить план', 'plan_cancel':'Отменить остаток плана', 'plan_skip':'Пропустить шаг',
+    'plan_answer':'Ответить на вопрос',
+}
+COMMAND_LABELS = {
+    'help':'«Помощь»', 'menu':'«Главное меню»', 'start':'«Запустить»', 'homework':'«Помощь с уроками»',
+    'study':'«Мои занятия»', 'tasks':'«Поручения»', 'shopping':'«Покупки»', 'settings':'«Настройки»',
+    'children':'«Школьники»', 'reports':'«Отчёты»', 'weather':'«Погода»', 'schedule':'«Расписание»',
+    'reminders':'«Напоминания»', 'today':'«Сегодня»', 'approvals':'«Согласования»',
+    'resume':'«Продолжить»', 'pause':'«Отложить»', 'cancel':'«Отменить»',
+    'plans':'«Покажи мои планы»', 'books':'«Покажи учебники»', 'notifications':'«Покажи уведомления»',
+}
+COMMAND_PATTERN = re.compile(r'(?<!\S)/('+'|'.join(COMMAND_LABELS)+r')\b(?!\w)')
+
+
+def agent_reply_text(result):
+    result=re.sub(r'^(?:Когда будешь готов: /study_ready|Другое объяснение: /study_explain) \d+\n?', '',result,flags=re.M)
+    result=re.sub(r' · /study_resume \d+', '',result)
+    result=re.sub(r'^Сессия №\d+\n?', '',result,flags=re.M)
+    result=re.sub(r'^/pause — отложить, /cancel — отменить\.\n?', '',result,flags=re.M)
+    result=re.sub(r'^Продолжу сохраненное действие после ответа\.\n?', '',result,flags=re.M)
+    result=re.sub(r'^/plan_resume [0-9a-f]{32} — продолжить; /plan_cancel [0-9a-f]{32} — отменить остаток\.\n?', '',result,flags=re.M)
+    result=re.sub(r'^Ответьте через /plan_answer [0-9a-f]{32} ваш ответ\.\n?', '',result,flags=re.M)
+    result=re.sub(r'/resume [0-9a-f]{32}\b','напишите «Продолжить»',result)
+    result=re.sub(r'\[\[invite:[0-9a-f]{32}\]\]', '', result)
+    result=re.sub(r' ?\[\[study:(?:ready|resume):\d{1,18}\]\]', '', result)
+    result=PLAN_ACTION.sub(lambda match: '«'+('Продолжить с текущей датой' if match[3] else PLAN_LABELS[match[1]])+'»', result)
+    return COMMAND_PATTERN.sub(lambda match: COMMAND_LABELS[match[1]],result).strip()
 
 
 def args(m):
@@ -97,11 +132,12 @@ async def send_list(m, rows, screen, buttons, extra=()):
 
 def build_router(settings,sessions,agent,llm,rag,redis):
     r=Router(); r.message.filter(F.chat.type==ChatType.PRIVATE)
+    onboarding=Onboarding(sessions,redis,settings)
     if redis is not None:
         middleware=SecurityMiddleware(settings,sessions,redis)
         r.message.outer_middleware(middleware); r.callback_query.outer_middleware(middleware)
     async def account(m,s):
-        u=await s.get(User,m.from_user.id); require(u,'Сначала /start или /join КОД КЛАСС ИМЯ.'); f=await s.get(Family,u.family_id); return u,f
+        u=await s.get(User,m.from_user.id); require(u,'Напишите «Привет», чтобы познакомиться со Спутником.'); f=await s.get(Family,u.family_id); return u,f
     async def execute(m, fn, screen=None, clarify=None):
         try:
             async with sessions.begin() as s:
@@ -109,17 +145,19 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             if screen is not None:
                 await send_screen(m, screen(result))
             elif result is not None:
-                await answer(m, result)
+                await answer(m, agent_reply_text(result))
         except DomainError as e:
             if clarify and e.code=='clarification_required': await talk(m,'Выберите школьника.',direct_tool=clarify)
-            else: await m.answer(str(e))
-        except (ValueError,TypeError): await m.answer('Проверьте формат команды. /help')
+            else: await m.answer(agent_reply_text(str(e)))
+        except (ValueError,TypeError): await m.answer('Уточните, что хотите сделать. Примеры есть в «Помощи».')
         except Exception: await m.answer('Сервис временно недоступен. Попробуйте еще раз.')
     @r.message(Command('menu'))
     @r.message(F.text == views.BACK)
     @r.message(CommandStart())
     async def start(m:Message):
         if redis is not None: await redis.delete(f'ui:prompt:{m.from_user.id}')
+        if args(m).startswith('join_') and redis is not None:
+            return await onboarding.invite(m,args(m)[5:])
         async with sessions() as s:
             u=await s.get(User,m.from_user.id); selected=None
             if u and u.role=='parent' and u.selected_child:
@@ -127,53 +165,60 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 svc=Services(s,u,family)
                 selected=next((x['label'] for x in await svc.children() if x['id']==u.selected_child),None)
         if u:
-            screen = Text(Bold('🐰 Зайчик'), '\nВыбран: '+selected if selected else '', '\nВыберите раздел, напишите вопрос или отправьте голосовое.')
+            greeting=f'{u.name}, с возвращением!' if u.name else 'С возвращением!'
+            idea='Напишите «Добавь хлеб в покупки» или пригласите школьника кнопкой ниже.' if u.role=='parent' else 'Попробуй спросить «Что у меня завтра по расписанию?»'
+            screen = Text(Bold('🛰️ Спутник на связи'), '\n'+greeting, '\nСмотрим дела для '+selected if selected else '', '\n\n'+idea)
             await m.answer(**screen.as_kwargs(), reply_markup=views.main_keyboard(u.role))
         else:
             await m.answer(**views.WELCOME.as_kwargs(), reply_markup=views.START_KEYBOARD)
 
     @r.message(F.text == views.HAVE_CODE)
+    @r.message(F.text == 'У меня есть код')
     async def join_help(m: Message):
-        await m.answer(**views.JOIN_HELP.as_kwargs())
+        if redis is None: return await m.answer(**views.JOIN_HELP.as_kwargs())
+        async with sessions() as s: existing=await s.get(User,m.from_user.id)
+        if existing: return await start(m)
+        await onboarding.ask(m,'code',CODE)
 
     async def create_family(m,name):
         try:
             async with sessions.begin() as s: await Accounts(s,settings).register_parent(m.from_user.id,name,settings.default_city,settings.timezone)
-            if redis is not None: await redis.delete(f'ui:prompt:{m.from_user.id}')
-            screen = Text(Bold('🐰 Семья создана'), '\n\nПригласите школьника командой /invite.')
-            await m.answer(**screen.as_kwargs(), reply_markup=views.main_keyboard('parent'))
-        except DomainError as e: await m.answer(str(e)+' /register_parent Имя')
+            await onboarding.finished(m,name,'parent',created=True)
+        except DomainError as e: await m.answer(str(e))
 
     @r.message(Command('register_parent'))
     @r.message(F.text == views.REGISTER)
+    @r.message(F.text == 'Создать семью')
     async def register(m:Message):
         name=args(m)
         if name: return await create_family(m,name)
-        if redis is None: return await m.answer('Введите своё имя или псевдоним: /register_parent Анна')
+        if redis is None: return await m.answer('Сейчас я не могу начать знакомство. Попробуйте чуть позже.')
         async with sessions() as s: existing=await s.get(User,m.from_user.id)
-        if existing: return await m.answer('Аккаунт уже зарегистрирован. /my_name Имя')
-        await ask_reply(m,'Зайчик · регистрация родителя\nКак вас зовут? Напишите имя или псевдоним, или «отмена».')
+        if existing: return await onboarding.ask(m,'own_name','Вы уже в семье. Хотите обновить своё имя? '+NAME)
+        await onboarding.ask(m,'parent_name',NAME)
     @r.message(Command('invite','invite_parent'))
+    @r.message(F.text == views.INVITE)
     async def invite(m:Message):
+        command=(m.text or '').partition(' ')[0].partition('@')[0]
+        await issue_invitation(m,'parent' if command=='/invite_parent' else 'child')
+
+    async def issue_invitation(m,role):
         try:
-            role='parent' if (m.text or '').split()[0].split('@')[0]=='/invite_parent' else 'child'
             async with sessions.begin() as s: token=await Accounts(s,settings).invite(m.from_user.id,role)
-            command = f'/join {token} 6 <имя>' if role == 'child' else f'/join {token} <имя>'
-            screen = Text(Bold('🔑 Приглашение в семью'), '\nДействует 30 минут. Передайте только члену семьи.',
-                          '\n\n', Code(command), '\nЗамените 6 на класс, а <имя> — на имя или псевдоним школьника (например, Саша).' if role == 'child' else 'Замените <имя> на имя или псевдоним родителя.')
-            await m.answer(**screen.as_kwargs())
+            await invitation_screen(m,token,role)
         except DomainError as e: await m.answer(str(e))
     @r.message(Command('join'))
     async def join(m:Message):
         try:
             parts=args(m).split(maxsplit=2)
-            require(len(parts)>=2,'Школьник: /join КОД КЛАСС ИМЯ. Родитель: /join КОД ИМЯ.')
+            if redis is not None and not parts: return await join_help(m)
+            if redis is not None and len(parts)==1: return await onboarding.invite(m,parts[0])
+            require(len(parts)>=2,'Пришлите код приглашения отдельным сообщением, и я спрошу имя.')
             grade=int(parts[1]) if parts[1].isdecimal() else None
-            require(grade is None or (len(parts)==3 and 1<=grade<=11),'Школьник: /join КОД КЛАСС ИМЯ (класс от 1 до 11).')
+            require(grade is None or (len(parts)==3 and 1<=grade<=11),'Понадобятся имя школьника и класс от 1 до 11.')
             name=parts[2] if grade is not None else ' '.join(parts[1:])
             async with sessions.begin() as s: role=await Accounts(s,settings).join(m.from_user.id,name,parts[0],grade)
-            screen = Text(Bold('🐰 Вы в семье'), '\nРоль — ', views.ROLE_NAMES[role], '.')
-            await m.answer(**screen.as_kwargs(), reply_markup=views.main_keyboard(role))
+            await onboarding.finished(m,name,role)
         except (ValueError,DomainError) as e: await m.answer(str(e))
     @r.message(Command('name'))
     async def rename(m:Message):
@@ -187,9 +232,13 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             else: await m.answer(str(e))
     @r.message(Command('my_name'))
     async def own_name(m:Message):
+        if redis is not None and not args(m):
+            async with sessions() as s: existing=await s.get(User,m.from_user.id)
+            if not existing: return await start(m)
+            return await onboarding.ask(m,'own_name',NAME)
         async def change(svc): return 'Ваше имя сохранено: '+await svc.rename_self(args(m))+'.'
         await execute(m,change)
-        if redis is not None: await redis.delete(f'chat:{m.from_user.id}')
+        if redis is not None: await redis.delete(f'chat:{m.from_user.id}',prompt_key(m))
 
     @r.message(Command('parents'))
     @r.message(F.text == views.PARENTS)
@@ -219,7 +268,13 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     async def invitations(m:Message):
         try:
             async with sessions.begin() as s: rows=await Accounts(s,settings).invitations(m.from_user.id)
-            await answer(m,'Активные приглашения:\n'+'\n'.join(f'{x["id"]} · {views.ROLE_NAMES[x["role"]]} · до {x["expires_at"]}' for x in rows)+'\n/revoke_invite ID' if rows else 'Активных приглашений нет.')
+            if not rows: return await m.answer('Активных приглашений нет.')
+            blocks=[Text(Bold('Приглашения в семью'))]
+            blocks.extend(Text(f"№{i} · {views.ROLE_NAMES[x['role']]} · до {x['expires_at']}") for i,x in enumerate(rows,1))
+            blocks.append(Text('Чтобы отозвать приглашение, напишите «Отзови приглашение» и его номер.'))
+            if redis is not None:
+                await redis.set(f'ui:invites:{m.from_user.id}',json.dumps([x['id'] for x in rows]),ex=900)
+            await send_screen(m,blocks)
         except DomainError as e: await m.answer(str(e))
     @r.message(Command('revoke_invite'))
     async def revoke_invite(m:Message):
@@ -229,34 +284,40 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         except DomainError as e: await m.answer(str(e))
 
     @r.message(Command('delete_account','delete_family'))
-    async def delete_request(m:Message):
-        mode='family' if (m.text or '').split()[0].split('@')[0]=='/delete_family' else 'account'
+    async def delete_request(m:Message, mode=None):
+        mode=mode or ('family' if (m.text or '').split()[0].split('@')[0]=='/delete_family' else 'account')
         try:
             async with sessions.begin() as s: fid,members,ids,whole=await deletion_scope(s,m.from_user.id,mode)
             token=secrets.token_urlsafe(12); key=f'security:delete:{m.from_user.id}'
-            await redis.set(key,json.dumps({'digest':hashlib.sha256(token.encode()).hexdigest(),'family':fid,'members':members,'mode':mode}),ex=settings.deletion_confirmation_seconds)
+            digest=hashlib.sha256(token.encode()).hexdigest()
+            await redis.set(key,json.dumps({'digest':digest,'family':fid,'members':members,'mode':mode}),ex=settings.deletion_confirmation_seconds)
             scope='всю семью и данные всех ее участников' if whole else 'ваш аккаунт, созданные вами и назначенные вам поручения/события, ваши учебные данные и документы'
-            await m.answer(f'Необратимое действие: удалить {scope}. Удаляются связанные записи и временный контекст семьи. Общие покупки и старые учебники без автора сохраняются при удалении только аккаунта. Копии в чужих сообщениях, Telegram и резервных копиях не удаляются.\nПодтвердите: /delete_confirm {token}\nОтмена: /delete_cancel')
+            await onboarding.ask(m,'delete_data',f'Подтвердите удаление. Я удалю {scope}, связанные записи и временный контекст. '
+                                 'При удалении только аккаунта общие покупки и старые учебники без автора сохранятся. '
+                                 'Копии в Telegram и резервных копиях останутся.\n\nНапишите «Да, удалить», чтобы подтвердить.',digest=digest)
         except DomainError as e: await m.answer(str(e))
     @r.message(Command('delete_cancel'))
     async def delete_cancel(m:Message):
-        await redis.delete(f'security:delete:{m.from_user.id}'); await m.answer('Удаление отменено.')
+        await redis.delete(f'security:delete:{m.from_user.id}',prompt_key(m)); await m.answer('Удаление отменено.')
     @r.message(Command('delete_confirm'))
-    async def delete_confirm(m:Message):
+    async def delete_confirm(m:Message, digest=None):
         key=f'security:delete:{m.from_user.id}'
         try:
             raw=await redis.get(key); require(raw,'Подтверждение отсутствует или истекло.')
-            p=json.loads(raw); require(secrets.compare_digest(p['digest'],hashlib.sha256(args(m).encode()).hexdigest()),'Неверный код подтверждения.')
+            p=json.loads(raw); require(secrets.compare_digest(p['digest'],digest or hashlib.sha256(args(m).encode()).hexdigest()),'Подтверждение устарело.')
             async with sessions.begin() as s:
                 members=await erase(s,m.from_user.id,p['mode'],p['family'],p['members'])
-                keys=[k for uid in members for k in (f'chat:{uid}',f'security:delete:{uid}',f'rag:delete:{uid}',f'ui:prompt:{uid}')]
+                keys=[k for uid in members for k in (f'chat:{uid}',f'security:delete:{uid}',f'rag:delete:{uid}',f'ui:prompt:{uid}',f'ui:invites:{uid}')]
                 await redis.delete(*keys)  # fail closed before committing DB erasure
-            await m.answer('Данные удалены из приложения. /start')
+            await m.answer('Данные удалены из приложения. Чтобы начать заново, напишите «Привет».')
         except DomainError as e: await m.answer(str(e))
     @r.message(Command('help'))
     @r.message(F.text == views.HELP)
-    async def help_cmd(m: Message):
-        await m.answer(**views.HELP_SCREEN.as_kwargs())
+    async def help_cmd(m: Message, *, detailed=False):
+        async with sessions() as s: u=await s.get(User,m.from_user.id)
+        if not u: return await start(m)
+        await m.answer(**views.help_screen(u.role,detailed=detailed).as_kwargs(),
+                       reply_markup=None if detailed else ui_keyboard([[('Что можно написать','ui:commands')]]))
 
     @r.message(Command('children'))
     @r.message(F.text == views.CHILDREN)
@@ -264,7 +325,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         try:
             async with sessions() as s:
                 u,f=await account(m,s); svc=Services(s,u,f); rows=await svc.children(); selected=await svc.selected_child()
-            await send_list(m,rows,views.children_screen,lambda x:[[('✓ '+x['label'] if x['id']==selected else 'Выбрать '+x['label'],f"ui:child:{x['id']}")]],[[('Сбросить выбор','ui:child_clear')],[('Пригласить: /invite','ui:invite_help')]])
+            await send_list(m,rows,views.children_screen,lambda x:[[('✓ '+x['label'] if x['id']==selected else 'Выбрать '+x['label'],f"ui:child:{x['id']}")]],[[('Сбросить выбор','ui:child_clear')],[(views.INVITE,'ui:invite_help')],[('Пригласить родителя','ui:invite_parent')]])
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось получить школьников.')
 
@@ -315,7 +376,8 @@ def build_router(settings,sessions,agent,llm,rag,redis):
     async def preferences(m:Message):
         try:
             async with sessions() as s: u,f=await account(m,s)
-            await m.answer('⚙️ Настройки\nОзвучивание: '+('включено' if u.voice_reply else 'выключено')+'\n'+('Изменить своё имя: /name Имя' if u.role=='child' else 'Изменить имя школьника: выберите его в /children, затем /name Имя')+'\nСвоё имя: /my_name Имя'+('\nМои родители: /parents' if u.role=='child' else ''),reply_markup=ui_keyboard([[('Выключить озвучивание' if u.voice_reply else 'Включить озвучивание',f'ui:voice:{int(not u.voice_reply)}')],[('Продолжить диалог','ui:resume'),('Отменить диалог','ui:cancel')],[('Согласования календаря','ui:approvals')],[('Главное меню','ui:menu')]]))
+            await m.answer(**Text(Bold('⚙️ Настройки'), '\nОзвучивание '+('включено' if u.voice_reply else 'выключено')).as_kwargs(),
+                           reply_markup=ui_keyboard([[('Изменить моё имя','ui:own_name'),('Мой профиль','ui:profile')],[('Выключить озвучивание' if u.voice_reply else 'Включить озвучивание',f'ui:voice:{int(not u.voice_reply)}')],[('Продолжить диалог','ui:resume'),('Отменить диалог','ui:cancel')],[('Согласования календаря','ui:approvals')],[('Главное меню','ui:menu')]]))
         except DomainError as e: await m.answer(str(e))
 
     @r.message(Command('approvals'))
@@ -331,7 +393,9 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                     if event and event.creator_id==u.id: allowed.add(x['id'])
             if not rows: await m.answer('Нет ожидающих согласований.')
             for x in rows:
-                await m.answer(f"№{x['id']} · {x['title']} · {x['action']} · {x['new_time'] or 'отмена'}",reply_markup=approval_keyboard(x['id']) if x['id'] in allowed else None)
+                action='Перенос на '+datetime.fromisoformat(x['new_time']).strftime('%d.%m в %H:%M') if x['new_time'] else 'Отмена события'
+                hint=f'\n\nНапишите «Согласуй запрос №{x["id"]}» или «Отклони запрос №{x["id"]}».' if x['id'] in allowed else '\n\nОжидает решения создателя события.'
+                await m.answer(**Text(Bold(x['title']), f'\nЗапрос №{x["id"]} · {action}',hint).as_kwargs(),reply_markup=approval_keyboard(x['id']) if x['id'] in allowed else None)
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось получить согласования.')
 
@@ -356,8 +420,8 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         await execute(m,lambda svc:svc.comment_task(int(ident),comment,source_message_id=m.message_id),views.action_screen)
 
     @r.message(Command('notifications'))
-    async def notifications(m:Message):
-        parts=args(m).split()
+    async def notifications(m:Message, *, filters=None):
+        parts=args(m).split() if filters is None else list(filters)
         if len(parts)>2: return await m.answer('Формат: /notifications [pending|sent|failed|cancelled] [страница]')
         status=parts.pop(0) if parts and not parts[0].isdigit() else None
         try:
@@ -372,9 +436,9 @@ def build_router(settings,sessions,agent,llm,rag,redis):
 
     @r.message(Command('reports'))
     @r.message(F.text == views.REPORTS)
-    async def reports(m: Message):
+    async def reports(m: Message, *, period=None, dates=()):
         from app.domain.reporting import report_dates
-        parts=args(m).split(); params={}
+        parts=args(m).split() if period is None else [period,*dates]; params={}
         if parts and parts[0] not in ('day','week','month','custom'):
             params['child_id']=parts.pop(0)
         if parts:
@@ -390,6 +454,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
 
     @r.message(Command('schedule'))
     @r.message(F.text == views.SCHEDULE)
+    @r.message(F.text == '🗓 Неделя')
     async def schedule(m:Message):
         async def get(svc):
             if hasattr(agent.registry,'calendar_events'): return await agent.registry.calendar_events(svc,svc.today.isoformat(),7)
@@ -397,6 +462,18 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             for i in range(7): events.extend(await (agent.registry.diary_for(svc) if hasattr(agent.registry,'diary_for') else agent.registry.diary).schedule(svc.today+timedelta(days=i)))
             return sorted(events,key=lambda e:e['time'][:16])
         async with processing(m): await execute(m,get,views.schedule_screen)
+
+    async def family_calendar(m,day_text):
+        async def get(svc):
+            if day_text=='завтра':
+                day=svc.today+timedelta(days=1)
+            elif day_text in (None,'сегодня'):
+                day=svc.today
+            else:
+                try: day=date.fromisoformat(day_text)
+                except ValueError: raise DomainError('Напишите дату в формате ГГГГ-ММ-ДД или скажите «на завтра».')
+            return await svc.events(day.isoformat(),calendar='family')
+        await execute(m,get,views.family_calendar_screen)
     @r.message(Command('weather'))
     @r.message(F.text == views.WEATHER)
     async def weather_cmd(m: Message):
@@ -424,34 +501,58 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         await execute(m,toggle)
     @r.message(Command('forget'))
     async def forget(m:Message):
-        await talk(m,'/forget'); await redis.delete(f'chat:{m.from_user.id}',f'ui:prompt:{m.from_user.id}')
+        async with sessions.begin() as s:
+            u,f=await account(m,s)
+            await s.execute(delete(ChatMessage).where(ChatMessage.user_id==u.id,ChatMessage.family_id==f.id))
+            own=select(AgentRequest.id).where(AgentRequest.user_id==u.id,AgentRequest.family_id==f.id)
+            await s.execute(delete(AgentOperation).where(AgentOperation.request_id.in_(own)))
+            # Keep request tombstones until ordinary retention expiry, preventing old updates from replaying writes.
+            await s.execute(update(AgentRequest).where(AgentRequest.id.in_(own)).values(answer='История этого запроса удалена.',trace={},status='forgotten'))
+            await s.execute(delete(DialogFlow).where(DialogFlow.user_id==u.id,DialogFlow.event_change_id.is_(None)))
+        if redis is not None: await redis.delete(f'chat:{m.from_user.id}',f'ui:prompt:{m.from_user.id}')
+        await m.answer('История диалога в приложении очищена. Семейные данные и отправленные сообщения Telegram не удалены.')
     @r.message(Command('demo'))
     async def demo(m:Message):
+        if not settings.demo_mode:
+            return await m.answer('Демонстрационный режим сейчас недоступен.')
+        if not args(m) and redis is not None:
+            async with sessions() as s:
+                u=await s.get(User,m.from_user.id)
+                if u and (u.role!='parent' or not (await s.get(Family,u.family_id)).is_demo):
+                    return await m.answer('Вы уже в семье и можете пользоваться ботом. Для демонстрации со школьным примером откройте бота с отдельного свободного аккаунта.',reply_markup=views.main_keyboard(u.role))
+            await onboarding.ask(m,'demo','Введите код демонстрационного стенда. Для обычной семьи напишите «Я родитель».')
+            return
+        await run_demo(m,args(m))
+
+    async def run_demo(m,supplied):
         try:
             code=settings.demo_access_code.get_secret_value()
-            require(settings.demo_mode and len(code)>=12 and code!='change-this-demo-code' and secrets.compare_digest(args(m),code),'Демо отключено или неверный код.')
+            require(settings.demo_mode and len(code)>=12 and code!='change-this-demo-code' and secrets.compare_digest(supplied.encode(),code.encode()),'Демо отключено или неверный код.')
+            token=None
             async with sessions.begin() as s:
                 u=await s.get(User,m.from_user.id)
                 if not u:
                     fid=await Accounts(s,settings).register_parent(m.from_user.id,'Родитель',settings.default_city,settings.timezone,demo=True)
                     u=await s.get(User,m.from_user.id); f=await s.get(Family,fid)
                     token=await Accounts(s,settings).invite(u.id,'child')
-                    result=f'Демосемья создана. Подключите отдельный аккаунт школьника: /join {token} 6 Саша. Затем повторите /demo с кодом для заполнения данных.'
+                    result='Демосемья создана. Перешлите приглашение на отдельный аккаунт школьника. Когда он войдёт, напишите «Демо», чтобы заполнить дневник.'
                 else:
-                    f=await s.get(Family,u.family_id); require(f and f.is_demo and u.role=='parent','Демо доступно только отдельной демосемье. Не смешивайте реальные и демонстрационные данные.')
+                    f=await s.get(Family,u.family_id); require(f and f.is_demo and u.role=='parent','Для демосемьи нужен отдельный свободный аккаунт родителя.')
                     svc=Services(s,u,f,getattr(settings,'task_recovery_days',14)); children=await svc.children()
                     if not children:
-                        result='Сначала подключите демо-школьника через /invite и /join.'
+                        result='Откройте приглашение со школьного аккаунта и ответьте на вопросы об имени и классе. Затем напишите «Демо» с аккаунта родителя.'
                     else:
                         cid=children[0]['id']; await seed_demo(svc,cid); existing=await s.scalar(select(Task.id).where(Task.family_id==f.id,Task.description=='Демо: помыть посуду'))
-                        if existing: result='Демо уже заполнено. Дневник доступен в /today и /schedule.'
+                        if existing: result='Демо уже заполнено. Напишите «Покажи расписание», чтобы увидеть уроки.'
                         else:
                             await svc.create_task('Демо: помыть посуду',svc.today.isoformat(),'19:00',cid,'daily',reminder=30)
                             await svc.add_item('Молоко'); await svc.add_item('Хлеб')
                             dt=datetime.now(ZoneInfo(f.timezone))+timedelta(hours=1)
                             await svc.create_event('Демо: математика',dt.isoformat(),'school',cid); await svc.create_event('Демо: семейная прогулка',(dt+timedelta(hours=2)).isoformat())
-                            result='Демо заполнено. /today, /tasks, /shopping.'
-            await answer(m,result)
+                            result='Демо заполнено. Можно написать «Что у меня сегодня?», «Покажи поручения» или «Что купить?»'
+            if redis is not None: await redis.delete(prompt_key(m))
+            await answer(m,result,views.main_keyboard('parent'))
+            if token: await invitation_screen(m,token,'child')
         except DomainError as e: await m.answer(str(e))
     async def child_names_in_answer(u,f,result):
         if not re.search(r'\b[0-9a-f]{32}\b',result): return result
@@ -465,55 +566,107 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         row=await agent.flows.active(u)
         markup=flow_keyboard(row) if row and flow_prompt(row) in result else None
         if markup is None and u.role=='child':
-            match=re.search(r'/study_ready (\d+)',result)
+            match=re.search(r'/study_ready (\d{1,18})|\[\[study:ready:(\d{1,18})\]\]',result)
             if match:
                 # The model text cannot grant access; verify the session in the domain.
                 async with sessions() as s:
                     actor,f=await account(m,s)
                     try:
-                        lesson=await agent.registry.tutor.resume(Services(s,actor,f),int(match[1]))
+                        lesson=await agent.registry.tutor.resume(Services(s,actor,f),int(match[1] or match[2]))
                         markup=study_keyboard(lesson['session_id'],lesson['status'])
                     except DomainError: pass
-        await answer(m,result,markup)
+        if markup is None and u.role=='child':
+            sessions_to_resume=list(dict.fromkeys(a or b for a,b in re.findall(
+                r'/study_resume (\d{1,18})|\[\[study:resume:(\d{1,18})\]\]',result)))
+            if sessions_to_resume:
+                markup=ui_keyboard([[('Продолжить занятие',f'ui:study_resume:{sid}')] for sid in sessions_to_resume])
+        plan_rows=[]
+        for action,pid,today in dict.fromkeys(PLAN_ACTION.findall(result)):
+            operation=action.removeprefix('plan_')+('_today' if today else '')
+            label='Продолжить с текущей датой' if today else PLAN_LABELS[action]
+            plan_rows.append([(label,f'p:{operation}:{pid}')])
+        if plan_rows:
+            plan_markup=ui_keyboard(plan_rows)
+            if markup: markup.inline_keyboard.extend(plan_markup.inline_keyboard)
+            else: markup=plan_markup
+        # Persist only a non-bearer delivery ticket. Resolve it at the private Telegram boundary,
+        # after checking the current parent, family, creator and expiry. Never feed the code to LLM/TTS.
+        tickets=list(dict.fromkeys(re.findall(r'\[\[invite:([0-9a-f]{32})\]\]',result)))
+        result=agent_reply_text(result)
+        if result:
+            await send_screen(m,views.agent_screen(result),markup)
+        for ticket in tickets:
+            try:
+                async with sessions.begin() as s:
+                    token,role=await Accounts(s,settings).deliver_agent_invite(u.id,ticket)
+                await invitation_screen(m,token,role)
+            except DomainError as exc: await m.answer(str(exc))
         if show_suspended:
             rows=await agent.flows.suspended(u)
-            if rows: await m.answer('Отложенные сценарии:',reply_markup=resume_keyboard(rows))
+            if rows: await m.answer('Отложенные просьбы',reply_markup=resume_keyboard(rows))
+        return result
 
-    async def talk(m,text,*,direct_tool=None):
+    async def talk(m,text,*,direct_tool=None,request_id=None):
         if not text.strip(): await m.answer('Не удалось распознать запрос.'); return
         if len(text)>settings.max_input_chars: await m.answer('Запрос слишком длинный.'); return
-        key=f'chat:{m.from_user.id}'
         try:
             async with sessions() as s: u,f=await account(m,s)
-            async with redis.lock(f'lock:{m.from_user.id}',timeout=settings.agent_timeout+60,blocking_timeout=1):
-                history=json.loads(await redis.get(key) or '[]')
+            request_id=request_id or f'telegram:{m.chat.id}:{m.message_id}'
+            source_text=text
+            quoted=m.reply_to_message
+            if quoted and quoted.from_user and quoted.from_user.id==m.bot.id and quoted.text and 'О себе —' not in quoted.text and 'Приглашение действует 30 минут' not in quoted.text and not text.strip().casefold() in ('да','нет','подтверждаю','отмена','/cancel'):
+                text += '\n[Ответ на сообщение бота: '+clean(quoted.text,settings)[:1000]+']'
+            async with redis.lock(f'lock:{u.id}',timeout=settings.agent_timeout+60,blocking_timeout=1):
+                await record(sessions,settings,u.id,request_id,'user',source_text)
+                action=None
+                confirmation_reply = text.strip().casefold() in ('да','нет','подтверждаю','отмена','/cancel')
+                row=await agent.flows.active(u) if confirmation_reply else None
+                if row and (not row.payload.get('mcp') or row.status != 'CONFIRMATION_REQUIRED'): row=None
+                if row:
+                    # A positive reply must refer to the current confirmation, not arbitrary history.
+                    quoted=m.reply_to_message
+                    async with sessions() as s:
+                        last=await s.scalar(select(ChatMessage).where(ChatMessage.user_id==u.id,
+                            ChatMessage.family_id==f.id,ChatMessage.event_key!=request_id).order_by(ChatMessage.id.desc()).limit(1))
+                    accepted=text.strip().casefold() in ('да','подтверждаю')
+                    if text.strip().casefold() == '/cancel':
+                        action=(row.id,row.revision,'reject')
+                    elif last and last.role=='assistant' and confirmation_text(row) in last.content and (
+                            not quoted or quoted.from_user and quoted.from_user.id==m.bot.id and last.event_key==f'out:{quoted.message_id}'):
+                        action=(row.id,row.revision,'confirm' if accepted else 'reject')
+                    else:
+                        return await m.answer('Уточните действие или используйте кнопку актуального подтверждения.')
                 async with processing(m):
-                    result=await agent.run(u,f,text,history,request_id=f"telegram:{m.chat.id}:{m.message_id}",direct_tool=direct_tool)
-                row=await agent.flows.active(u)
-                waiting=bool(row and flow_prompt(row) in result) or 'Ожидается решение родителя.' in result
-                if waiting or text.startswith(('/new','/pause','/cancel','/forget')):
-                    # Incomplete intent lives in PostgreSQL, never resurrect it from Redis history.
-                    await redis.delete(key)
-                elif not text.startswith('/'):
-                    history=(history+[{'role':'user','content':redact_text(text,model_secrets(settings))},{'role':'assistant','content':redact_text(result,model_secrets(settings))}])[-8:]
-                    await redis.set(key,json.dumps(history,ensure_ascii=False),ex=86400)
+                    result=await agent.run(u,f,text,request_id=request_id,action=action,source_text=source_text,direct_tool=direct_tool)
                 result=await child_names_in_answer(u,f,result)
-                await send_agent_result(m,u,result,show_suspended=text=='/resume')
-            if u.voice_reply and not text.startswith('/') and direct_tool is None:
+                spoken=await send_agent_result(m,u,result,show_suspended=text=='/resume')
+            if u.voice_reply and not text.startswith('/') and direct_tool is None and '[[invite:' not in result:
                 try:
-                    if await llm.budget_mode() in ('critical','exhausted','unknown'):
-                        await m.answer('Озвучивание временно отключено для экономии квоты.'); return
-                    await m.answer_audio(BufferedInputFile(await llm.speech(result),filename='zaychik.wav'))
+                    if await llm.budget_mode() not in ('critical','exhausted','unknown'):
+                        await m.answer_audio(BufferedInputFile(await llm.speech(spoken),filename='sputnik.wav'))
                 except Exception: await m.answer('Озвучивание временно недоступно.')
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось завершить запрос. Если он изменял данные, проверьте их перед повтором. /help')
 
-    @r.message(Command('resume','pause','cancel','new'))
+    @r.message(Command('resume','pause','cancel','new','plans','plan_resume','plan_cancel','plan_skip','plan_answer'))
     async def dialog_command(m:Message):
         command=(m.text or '').split()[0].split('@')[0]
         if command=='/cancel' and redis is not None and await redis.delete(f'ui:prompt:{m.from_user.id}'):
             await m.answer('Действие отменено.'); return
         await talk(m,command+(' '+args(m) if args(m) else ''))
+
+    @r.callback_query(F.data.startswith('p:'))
+    async def plan_callback(c:CallbackQuery):
+        match=re.fullmatch(r'p:(resume|resume_today|cancel|skip|answer):([0-9a-f]{32})',c.data or '')
+        if not match or not isinstance(c.message,Message) or c.message.chat.type!=ChatType.PRIVATE or c.message.chat.id!=c.from_user.id:
+            await c.answer('Недоступно.',show_alert=True); return
+        await c.answer()
+        m=c.message.model_copy(update={'from_user':c.from_user})
+        operation,pid=match.groups()
+        if operation=='answer':
+            return await onboarding.ask(m,'plan_answer','Напишите ответ на вопрос плана.',plan_id=pid)
+        command=f'/plan_{operation.removesuffix("_today")} {pid}'+(' today' if operation=='resume_today' else '')
+        await talk(m,command,request_id=f'telegram-plan:{m.chat.id}:{m.message_id}:{c.data}')
 
     @r.callback_query(F.data.startswith('f:'))
     async def flow_callback(c:CallbackQuery):
@@ -530,7 +683,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 # State revision/ownership prevents a second execution even from a new callback ID.
                 await send_agent_result(c.message.model_copy(update={'from_user':c.from_user}),u,await child_names_in_answer(u,f,result))
         except DomainError as e: await c.message.answer(str(e))
-        except Exception: await c.message.answer('Не удалось обработать выбор. /resume')
+        except Exception: await c.message.answer('Не удалось обработать выбор. Напишите «Продолжить», чтобы открыть сохранённые просьбы.')
 
     @r.callback_query(F.data.startswith('ec:'))
     async def approval_callback(c:CallbackQuery):
@@ -548,7 +701,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             except Exception: pass
         except DomainError as e: await c.message.answer(str(e))
         except Exception: await c.message.answer('Не удалось проверить согласование. Повторите позже.')
-    async def study_action(m,action,session_id=None,number=None,response=None):
+    async def study_action(m,action,session_id=None,number=None,response=None,*,topic=None):
         tutor=agent.registry.tutor
         token=trace_context.set(UsageTrace())
         try:
@@ -559,33 +712,50 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 elif action=='answer':
                     result=await tutor.submit(svc,session_id,number,response)
                 else:
-                    result=await getattr(tutor,action)(svc,session_id)
-            if action=='list':
+                    if session_id is None:
+                        rows=(await tutor.pending(svc))['sessions']
+                        matches=[row for row in rows if topic is None or topic==phrases.normalized(row['topic'])]
+                        if len(matches)==1:
+                            session_id=matches[0]['session_id']
+                        else:
+                            result={'sessions':rows}
+                    if session_id is not None:
+                        result=await getattr(tutor,action)(svc,session_id)
+            if 'sessions' in result:
                 rows=result['sessions']
-                await send_list(m,rows,lambda batch:[Text('Учебные сессии:')]+[Text(f"№{x['session_id']} · {x['topic']} · {x['answered']}/{x['total']}") for x in batch] if batch else [Text('Нет незавершённых занятий. /homework тема')],lambda x:[[(f"Продолжить №{x['session_id']}",f"ui:study_resume:{x['session_id']}")]])
+                await send_list(m,rows,lambda batch:[Text(Bold('📚 Мои занятия'), '\nНапиши «Продолжи занятие» и название темы или номер.')]+[Text(f"№{x['session_id']} · {x['topic']} · {x['answered']}/{x['total']}") for x in batch] if batch else [Text('Нет незавершённых занятий. Напиши, какую тему хочешь разобрать.')],lambda x:[[(f"Продолжить №{x['session_id']}",f"ui:study_resume:{x['session_id']}")]])
                 return
             if result['status']=='EVALUATING':
                 # Commit the final answer before the fallible external model call.
+                await clear_study_question(m,session_id)
                 try:
                     async with sessions.begin() as s:
                         u,f=await account(m,s); grade=await tutor.evaluate(Services(s,u,f),session_id)
                     result={'status':'COMPLETED','result':grade,'session_id':session_id}
                 except Exception:
-                    await m.answer(f'Все ответы сохранены. Проверка временно недоступна. /study_resume {session_id} — повторить проверку.'); return
+                    await m.answer('Я сохранил ответы. Сейчас проверка недоступна. Вернись к занятию чуть позже.',
+                                   reply_markup=ui_keyboard([[('Продолжить занятие',f'ui:study_resume:{session_id}')]])); return
             status=result['status']; sid=result['session_id']
+            if status!='QUESTIONING':
+                await clear_study_question(m,sid)
             if status=='QUESTIONING':
-                await m.answer(f"Учёба #{sid} · вопрос {result['number']}/{result['total']}\n{result['question']}\n\nОтветь на это сообщение или /study_answer {sid} {result['number']} твой ответ.",reply_markup=ForceReply())
-                await m.answer('Управление занятием:',reply_markup=study_keyboard(sid,status))
+                if redis is not None:
+                    await redis.set(prompt_key(m),json.dumps({'step':'study_answer','session_id':sid,'number':result['number']}),ex=900)
+                await m.answer(**Text(Bold(f"📚 Вопрос {result['number']} из {result['total']}"), '\n\n',result['question'],
+                    '\n\nНапиши ответ обычным сообщением. Если нужна пауза, напиши «Отложи занятие».').as_kwargs(),reply_markup=study_keyboard(sid,status))
             elif status=='EXPLAINING':
                 sources='\n'.join(f"{x['title']}, стр. {x['page']}" for x in result.get('sources',[]))
-                await answer(m,(result.get('explanation') or 'Старое объяснение не сохранено.')+('\nНайденные материалы учебников:\n'+sources if sources else '\nМатериалы учебника не найдены или недоступны; объяснение основано на общих знаниях модели.')+f'\n\nГотов? /study_ready {sid}\nДругое объяснение: /study_explain {sid}\nОтмена: /study_cancel {sid}',study_keyboard(sid))
+                await send_screen(m,views.agent_screen((result.get('explanation') or 'Объяснение этой темы недоступно.')+
+                    ('\n\n📖 Материалы\n'+sources if sources else '')+
+                    '\n\nКогда будешь готов, напиши «Начать проверку». Можно попросить «Объясни по-другому».'),study_keyboard(sid))
             elif status=='COMPLETED':
                 grade=result['result']; percent=grade.get('percent',round(100*grade['score']/grade['max_score']))
-                await answer(m,f"Результат: {grade['score']}/{grade['max_score']} ({percent}%)\nПо вопросам: {', '.join(map(str,grade.get('points',[])))}\n{grade.get('feedback','')}\n{grade.get('recommendations','')}\nПовторить тему: /homework тема")
-            elif status=='CANCELLED': await m.answer(f'Учебная сессия №{sid} отменена. /homework тема')
-            else: await m.answer(f'Сессия ещё не подготовлена. /study_resume {sid}')
+                await send_screen(m,views.agent_screen(f"📚 Итог занятия\n{grade['score']} из {grade['max_score']} баллов · {percent}%\n\n"+
+                    '\n\n'.join(filter(None,(grade.get('feedback'),grade.get('recommendations'))))))
+            elif status=='CANCELLED': await m.answer('Занятие отменено. Когда захочешь вернуться к учёбе, напиши любую тему.')
+            else: await m.answer('Занятие ещё не готово.',reply_markup=ui_keyboard([[('Продолжить занятие',f'ui:study_resume:{sid}')]]))
         except DomainError as e: await m.answer(str(e))
-        except Exception: await m.answer('Учебный сервис временно недоступен. /study — проверить сохранённые занятия.')
+        except Exception: await m.answer('Сейчас не удалось открыть занятие.',reply_markup=ui_keyboard([[('Мои занятия','ui:study')]]))
         finally: trace_context.reset(token)
 
     @r.message(Command('study','study_ready','study_resume','study_explain','study_cancel','study_answer'))
@@ -613,6 +783,17 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         async with processing(m): await study_action(m,'answer',int(match[1]),int(match[2]),text)
         return True
 
+    async def clear_study_question(m,session_id=None):
+        raw=await redis.get(prompt_key(m)) if redis is not None else None
+        state=json.loads(raw) if raw and raw.startswith('{') else {}
+        if state.get('step')=='study_answer' and session_id in (None,state['session_id']):
+            await redis.delete(prompt_key(m))
+
+    async def pause_study(m):
+        await clear_study_question(m)
+        await m.answer('Прогресс сохранён. Когда будет удобно, напиши «Продолжи занятие».',
+                       reply_markup=ui_keyboard([[('Мои занятия','ui:study')]]))
+
     @r.message(Command('homework'))
     @r.message(F.text == views.HOMEWORK)
     async def homework(m:Message):
@@ -626,7 +807,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             async with processing(m):
                 data=io.BytesIO(); await m.bot.download(m.voice,destination=data); require(0<len(data.getvalue())<=settings.max_voice_bytes,'Пустое аудио или превышен лимит.'); text=await llm.transcribe(data.getvalue())
             require(len(text.strip())<=settings.max_input_chars,'Распознанный текст слишком длинный.')
-            if not await ui_reply(m,text) and not await study_reply(m,text): await talk(m,text)
+            await conversation(m,text)
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось распознать голосовое сообщение.')
     @r.message(Command('books'))
@@ -641,33 +822,39 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             for d in docs:
                 metadata=f'{d.grade} класс, {d.subject}' if d.grade and d.subject else 'предмет/класс не указаны'
                 lines.append(f'{d.id}. {d.title} — {metadata} — {states[d.status]} ({d.indexed_count}/{d.chunk_count})'+(f'\n{d.error}' if d.error else ''))
-            lines.append('Удалить: /book_delete ID. При ошибке загрузите исходный PDF повторно.')
+            lines.append('Для удаления напишите «Удали учебник» и его название или номер.')
             return '\n'.join(lines)
         await execute(m,get)
 
     @r.message(Command('book_delete'))
-    async def book_delete(m:Message):
+    async def book_delete(m:Message, *, query=None):
         try:
-            ident=int(args(m))
-            require(ident>0,'Укажите ID учебника: /book_delete ID.')
+            query=(query or args(m)).strip(' «»"№')
+            require(query,'Назовите учебник, который хотите удалить.')
             async with sessions() as s:
                 u,_=await account(m,s)
-                doc=next((d for d in await rag.list_documents(s,u) if d.id==ident),None)
-                require(doc,'Учебник не найден.')
-            await redis.set(f'rag:delete:{m.from_user.id}',str(ident),ex=settings.deletion_confirmation_seconds)
-            await m.answer(f'Удалить учебник «{doc.title}» для всей семьи?\nДля подтверждения: /book_delete_confirm {ident}')
+                docs=await rag.list_documents(s,u)
+                exact=[d for d in docs if phrases.normalized(d.title)==phrases.normalized(query)]
+                matches=([d for d in docs if str(d.id)==query] if query.isdecimal() else
+                         exact or [d for d in docs if phrases.normalized(query) in phrases.normalized(d.title)])
+                require(len(matches)==1,'В списке несколько подходящих учебников. Напишите номер рядом с названием.' if matches else 'Учебник не найден. Напишите «Покажи учебники», чтобы увидеть список.')
+                doc=matches[0]
+            key=f'rag:delete:{m.from_user.id}'
+            await redis.set(key,str(doc.id),ex=settings.deletion_confirmation_seconds)
+            await onboarding.ask(m,'delete_book',f'Удалить учебник «{doc.title}» для всей семьи? Напишите «Да, удалить», чтобы подтвердить.',book_id=doc.id)
         except DomainError as e: await m.answer(str(e))
-        except (ValueError,TypeError): await m.answer('Укажите ID учебника: /book_delete ID.')
+        except (ValueError,TypeError): await m.answer('Назовите учебник или напишите его номер из списка.')
         except Exception: await m.answer('Сервис временно недоступен.')
 
     @r.message(Command('book_delete_confirm'))
-    async def book_delete_confirm(m:Message):
+    async def book_delete_confirm(m:Message, ident=None):
+        ident=ident or (int(args(m)) if args(m).isdecimal() else 0)
         async def remove(svc):
-            ident=int(args(m)); require(ident>0,'Укажите ID учебника.')
+            require(ident>0,'Назовите учебник или напишите его номер из списка.')
             key=f'rag:delete:{m.from_user.id}'
-            require(await redis.get(key)==str(ident),'Подтверждение отсутствует или истекло. /book_delete ID')
+            require(await redis.get(key)==str(ident),'Подтверждение истекло. Попросите удалить учебник ещё раз.')
             await rag.delete_document(svc.s,svc.u,ident)
-            await redis.delete(key)
+            await redis.delete(key,prompt_key(m))
             return 'Учебник удалён из базы знаний семьи.'
         await execute(m,remove)
 
@@ -685,9 +872,9 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 book,queued=await rag.ingest(s,u,doc.file_name,data.getvalue(),subject,grade)
                 ident,count=book.id,book.chunk_count
             if queued:
-                await m.answer(f'Учебник №{ident} принят в очередь: {count} фрагментов. Статус: /books. Не загружайте личные документы: текст учебника обрабатывается внешней моделью.')
+                await m.answer(f'📚 Учебник №{ident} в очереди на обработку. Проверить готовность можно фразой «Покажи учебники». Для занятий подходят учебные материалы без личных данных.')
             else:
-                await m.answer(f'Этот PDF уже есть в вашей семье (№{ident}). Повторная индексация не запущена. /books')
+                await m.answer(f'Этот PDF уже есть в учебниках семьи под номером {ident}.')
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось принять PDF. Попробуйте позже.')
     async def ask_reply(m,prompt,*,parent_id=None):
@@ -700,26 +887,26 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         quoted=m.reply_to_message
         if not quoted or not quoted.from_user or quoted.from_user.id!=m.bot.id: return False
         prompt=quoted.text or ''
-        if not prompt.startswith('Зайчик · '): return False
+        if not prompt.startswith('Спутник · '): return False
         key=f'ui:prompt:{m.from_user.id}'
         stored=await redis.get(key) if redis is not None else None
         payload=json.loads(stored) if stored and stored.startswith('{') else {}
         if (payload.get('message') if payload else stored)!=str(quoted.message_id):
             await m.answer('Запрос устарел или отменён. Откройте раздел заново.'); return True
         await redis.delete(key)
-        if text.strip().casefold() in ('отмена','cancel') and prompt.startswith('Зайчик · '):
+        if text.strip().casefold() in ('отмена','cancel') and prompt.startswith('Спутник · '):
             await m.answer('Действие отменено.'); return True
-        if prompt=='Зайчик · регистрация родителя\nКак вас зовут? Напишите имя или псевдоним, или «отмена».':
+        if prompt=='Спутник · регистрация родителя\nКак вас зовут? Напишите имя или псевдоним, или «отмена».':
             await create_family(m,text); return True
-        if payload.get('parent_id') and prompt.startswith('Зайчик · обращение к родителю'):
+        if payload.get('parent_id') and prompt.startswith('Спутник · обращение к родителю'):
             async def change(svc):
                 result=await svc.set_parent_alias(payload['parent_id'],None if text.strip().casefold()=='сброс' else text)
                 return 'Обращение сохранено: '+result['label']+'.'
             await execute(m,change); await redis.delete(f'chat:{m.from_user.id}'); return True
-        match=re.fullmatch(r'Зайчик · возврат №(\d+) / попытка (\d+)\nНапишите причину возврата или «отмена».',prompt)
+        match=re.fullmatch(r'Спутник · возврат №(\d+) / попытка (\d+)\nНапишите причину возврата или «отмена».',prompt)
         if match:
             await execute(m,lambda svc:svc.reject_task(int(match[1]),int(match[2]),text),views.action_screen); return True
-        match=re.fullmatch(r'Зайчик · изменение напоминания №(\d+) / версия (\d+)\nОтветьте: ГГГГ-ММ-ДД ЧЧ:ММ или «отмена».',prompt)
+        match=re.fullmatch(r'Спутник · изменение напоминания №(\d+) / версия (\d+)\nОтветьте: ГГГГ-ММ-ДД ЧЧ:ММ или «отмена».',prompt)
         if match:
             async def edit(svc):
                 ident,version=int(match[1]),int(match[2]); rule=await svc.reminder_target(ident)
@@ -728,12 +915,12 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 await svc.edit_reminder(ident,rule.title,*parts,rule.recurrence,rule.weekdays)
                 return 'Напоминание изменено.'
             await execute(m,edit); return True
-        if prompt=='Зайчик · покупка\nНапишите названия товаров через запятую, или «отмена».':
+        if prompt=='Спутник · покупка\nНапишите названия товаров через запятую, или «отмена».':
             titles=[x.strip() for x in re.split(r'[,\n]',text) if x.strip()]
             if not 1<=len(titles)<=20 or any(len(x)>200 for x in titles):
                 await m.answer('Укажите от 1 до 20 названий длиной до 200 символов. /shopping'); return True
             await talk(m,'Добавление покупок',direct_tool=('add_shopping_items',{'titles':titles})); return True
-        if prompt=='Зайчик · напоминание\nНапишите, о чём и когда напомнить, или «отмена».':
+        if prompt=='Спутник · напоминание\nНапишите, о чём и когда напомнить, или «отмена».':
             await talk(m,'/new Создай напоминание: '+text); return True
         return False
 
@@ -757,8 +944,8 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 if action=='menu': await start(m)
                 elif action=='children': await children(m)
                 elif action=='study': await study_action(m,'list')
-                elif action=='study_later': await m.answer('Прогресс сохранён. /study — продолжить.',reply_markup=ui_keyboard([[('Мои занятия','ui:study')],[('Главное меню','ui:menu')]]))
-                elif action=='invite_help': await m.answer('Создайте приглашение командой /invite.')
+                elif action=='study_later': await pause_study(m)
+                elif action=='invite_help': await invite(m)
                 elif action=='settings': await preferences(m)
                 elif action=='reminders':
                     with suppress(Exception): await c.message.edit_reply_markup(reply_markup=None)
@@ -768,6 +955,14 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                     await shopping(m)
                 else: await approvals(m)
                 return
+            if action=='own_name' and not values: return await own_name(m)
+            if action=='profile' and not values:
+                async with sessions() as s: u,_=await account(m,s)
+                return await show_profile(m,u)
+            if action=='profile_note' and not values: return await onboarding.ask(m,'profile_note',NOTE)
+            if action=='profile_note_delete' and not values: return await onboarding.save_note(m,None)
+            if action=='invite_parent' and not values: return await issue_invitation(m,'parent')
+            if action=='commands' and not values: return await help_cmd(m,detailed=True)
             if action=='voice' and values in (['0'],['1']):
                 async with sessions.begin() as s:
                     u,f=await account(c,s); u.voice_reply=values==['1']
@@ -780,14 +975,13 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 async with redis.lock(f'lock:{u.id}',timeout=settings.agent_timeout+60,blocking_timeout=1):
                     async with processing(m):
                         result=await agent.run(u,f,'/'+action,[],request_id=f'telegram-callback:{c.id}')
-                    await redis.delete(f'chat:{u.id}')
                     await send_agent_result(m,u,await child_names_in_answer(u,f,result),show_suspended=action=='resume')
                 return
             if action=='parent_alias' and len(values)==1:
                 async with sessions() as s:
                     u,f=await account(c,s); rows=await Services(s,u,f).parent_profiles()
                 row=next((x for x in rows if x['id']==values[0]),None); require(row,'Родитель не найден.')
-                await ask_reply(m,'Зайчик · обращение к родителю '+row['name']+'\nНапишите имя, «сброс» или «отмена».',parent_id=row['id']); return
+                await ask_reply(m,'Спутник · обращение к родителю '+row['name']+'\nНапишите имя, «сброс» или «отмена».',parent_id=row['id']); return
             if action in ('child','child_clear'):
                 require((action=='child_clear' and not values) or (action=='child' and len(values)==1 and re.fullmatch(r'[0-9a-f]{32}',values[0])),'Кнопка устарела.')
                 async with sessions.begin() as s:
@@ -796,7 +990,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                 await children(m); return
             if action in ('shop_add','rem_add') and not values:
                 prompt={'shop_add':'покупка\nНапишите названия товаров через запятую','rem_add':'напоминание\nНапишите, о чём и когда напомнить'}[action]
-                await ask_reply(m,'Зайчик · '+prompt+', или «отмена».'); return
+                await ask_reply(m,'Спутник · '+prompt+', или «отмена».'); return
             require(all(re.fullmatch(r'\d{1,10}',x) for x in values),'Кнопка устарела.')
             nums=list(map(int,values))
             if action in ('ready','explain','study_resume','study_cancel') and len(nums)==1:
@@ -815,8 +1009,8 @@ def build_router(settings,sessions,agent,llm,rag,redis):
                     elif action in ('rem_edit','rem_cancel'):
                         rule=await svc.reminder_target(oid); require(rule.version==version,'Напоминание изменилось. /reminders'); title=rule.title
                     else: result=await svc.cancel_reminder(oid,version=version)
-                if action=='reject': await ask_reply(m,f'Зайчик · возврат №{oid} / попытка {version}\nНапишите причину возврата или «отмена».'); return
-                if action=='rem_edit': await ask_reply(m,f'Зайчик · изменение напоминания №{oid} / версия {version}\nОтветьте: ГГГГ-ММ-ДД ЧЧ:ММ или «отмена».'); return
+                if action=='reject': await ask_reply(m,f'Спутник · возврат №{oid} / попытка {version}\nНапишите причину возврата или «отмена».'); return
+                if action=='rem_edit': await ask_reply(m,f'Спутник · изменение напоминания №{oid} / версия {version}\nОтветьте: ГГГГ-ММ-ДД ЧЧ:ММ или «отмена».'); return
                 if action=='rem_cancel':
                     await m.answer(f'Отменить напоминание «{title}»?',reply_markup=ui_keyboard([[('Да, отменить',f'ui:rem_stop:{oid}:{version}'),('Назад','ui:reminders')]])); return
                 if action=='rem_stop':
@@ -843,8 +1037,294 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         except DomainError as e: await m.answer(str(e))
         except Exception: await m.answer('Не удалось обработать действие. Проверьте результат перед повтором.')
 
+    async def show_profile(m,u):
+        profile=Text('Имя в профиле — ', Bold(u.name or 'пока без имени'), '. Роль в семье — ', views.ROLE_NAMES[u.role].lower(), '.')
+        if u.role=='child' and u.grade:
+            profile += Text(f'\nКласс — {u.grade}.')
+        if u.profile_note:
+            profile += Text('\nО себе — ', u.profile_note)
+        profile += Text('\n\nХочешь другое обращение? Напиши «Зови меня Саша».' if u.role=='child'
+                        else '\n\nХотите другое обращение? Напишите «Зови меня Саша».')
+        rows=[[('Изменить моё имя','ui:own_name')],[('Изменить заметку' if u.profile_note else 'Записать о себе','ui:profile_note')]]
+        if u.profile_note:
+            rows.append([('Удалить заметку','ui:profile_note_delete')])
+        await m.answer(**profile.as_kwargs(),reply_markup=ui_keyboard(rows) if redis is not None else None)
+
+    async def set_selected_child(m,name):
+        async def change(svc):
+            if name is None:
+                await svc.select_child(None)
+                return 'Сбросил выбор школьника.'
+            rows=await svc.children()
+            wanted=phrases.normalized(name.strip('«»"'))
+            matches=[x for x in rows if phrases.normalized(x['label'])==wanted]
+            require(len(matches)==1,'Напишите «Покажи школьников» и уточните имя из списка.')
+            await svc.select_child(matches[0]['id'])
+            return f'Дальше буду показывать дела школьника «{matches[0]["label"]}».'
+        await execute(m,change)
+
+    async def rename_selected_child(svc,name):
+        stored=await svc.rename_child(name.strip('«»"'))
+        return f'Имя школьника сохранено. Буду обращаться «{stored}».'
+
+    async def return_by_description(m,query):
+        try:
+            async with sessions() as s:
+                u,f=await account(m,s); svc=Services(s,u,f)
+                review=await svc.review_tasks()
+                wanted=phrases.normalized(query.strip(' «»"№'))
+                eligible=[x for x in review if x['status']=='done']
+                if wanted.isdecimal():
+                    matches=[x for x in eligible if str(x['id'])==wanted]
+                else:
+                    matches=[x for x in eligible if phrases.normalized(x['description'])==wanted]
+                require(len(matches)==1,'Откройте «Поручения» и уточните название или номер выполненного поручения.')
+                task=matches[0]
+            await onboarding.ask(m,'return_task',f'Что нужно доработать в поручении «{task["description"]}»?',
+                                 occurrence_id=task['id'],attempt=task.get('attempt',0))
+        except DomainError as exc:
+            await m.answer(str(exc))
+
+    async def plan_from_text(m,command,query=None):
+        from app.agent.plans import Plans, first_pending
+        if command=='plans' or not query and command not in ('plan_answer',):
+            return await talk(m,'/'+command)
+        try:
+            async with sessions() as s: u,f=await account(m,s)
+            rows=await Plans(sessions,agent.journal,settings).list(u,f)
+            matches=[]
+            for row in rows:
+                idx=first_pending(row.payload)
+                if idx is not None and (query is None or query==phrases.normalized(row.payload['steps'][idx]['request'])):
+                    matches.append(row)
+            if len(matches)!=1:
+                await m.answer('Уточните план. После «Продолжи план» можно написать точный текст следующего шага.')
+                return await talk(m,'/plans')
+            pid=matches[0].id
+            if command=='plan_answer':
+                return await onboarding.ask(m,'plan_answer','Напишите ответ на вопрос плана.',plan_id=pid)
+            await talk(m,f'/{command} {pid}')
+        except DomainError as exc:
+            await m.answer(str(exc))
+
+    async def conversation(m,text):
+        phrase=phrases.normalized(text)
+        section=phrases.navigation(phrase)
+        raw=await redis.get(prompt_key(m)) if redis is not None else None
+        state=json.loads(raw) if raw and raw.startswith('{') else {}
+        step=state.get('step')
+        if step in ('delete_data','delete_book'):
+            if phrase in ('отмена','нет','назад'):
+                if step=='delete_data': return await delete_cancel(m)
+                await redis.delete(prompt_key(m),f'rag:delete:{m.from_user.id}')
+                return await m.answer('Удаление учебника отменено.')
+            if not phrases.confirmed(text):
+                return await m.answer('Если хотите удалить, напишите «Да, удалить». Чтобы выйти, напишите «Отмена».')
+            await redis.delete(prompt_key(m))
+            if step=='delete_data': return await delete_confirm(m,state['digest'])
+            return await book_delete_confirm(m,state['book_id'])
+        if step=='return_task':
+            if phrase in ('отмена','назад'): return await onboarding.consume(m,text,state)
+            await redis.delete(prompt_key(m))
+            return await execute(m,lambda svc:svc.reject_task(state['occurrence_id'],state['attempt'],text),views.action_screen)
+        if step=='study_answer':
+            if phrase in ('отложи занятие','отложить занятие','отмена','назад'):
+                return await pause_study(m)
+            lesson=phrases.study_action(phrase)
+            if lesson:
+                action,target=lesson
+                if not target:
+                    return await study_action(m,action,state['session_id'])
+            elif phrase in ('очисти историю чата','очисти переписку','очистить историю чата','забудь наш разговор'):
+                return await forget(m)
+            elif section not in ('мои занятия','главное меню'):
+                return await study_action(m,'answer',state['session_id'],state['number'],text)
+            await clear_study_question(m)
+            state={}
+        if state.get('step'):
+            if state['step']=='plan_answer':
+                await redis.delete(prompt_key(m))
+                if text.strip().casefold()=='отмена':
+                    return await m.answer('Ответ отложен.')
+                return await talk(m,f'/plan_answer {state["plan_id"]} {text.strip()}')
+            if state['step']=='demo' and text.strip().casefold() not in ('отмена','назад','cancel'):
+                if await allow(redis,'demo',m.from_user.id,settings.demo_attempts_per_window,settings.join_window_seconds):
+                    await redis.delete(prompt_key(m))
+                    await run_demo(m,text.strip())
+                else: await m.answer('Слишком много попыток. Попробуйте позже.')
+            else: await onboarding.consume(m,text,state)
+            return
+        if await ui_reply(m,text) or await study_reply(m,text): return
+        if phrase in ('демо','открой демо','демонстрация'): return await demo(m)
+        async with sessions() as s: u=await s.get(User,m.from_user.id)
+        link=INVITE_LINK.fullmatch(text.strip())
+        if redis is not None and (link or re.fullmatch(TOKEN,text.strip())):
+            return await onboarding.invite(m,link[1] if link else text.strip())
+        if not u:
+            if phrase in ('я родитель','родитель','я мама','мама','я папа','папа','создать семью','хочу создать семью'):
+                return await register(m)
+            if phrase in ('я школьник','я школьница','я ученик','я ученица','у меня есть код','меня пригласили','школьник'):
+                return await join_help(m)
+            return await start(m)
+        if phrase in ('как пользоваться','помощь','что ты умеешь','как начать'): return await help_cmd(m)
+        if phrase in ('кто ты','кто тебя создал','кто твои создатели','расскажи о себе'):
+            return await m.answer(**Text(Bold('🛰️ Я Спутник'), '\nПомогаю вашей семье не терять важное: утром подскажу расписание, '
+                                  'днём напомню о делах, а за уроками помогу разобрать трудную тему. Меня создала команда Unicorn.').as_kwargs())
+        if phrase in ('кто я','как меня зовут','как ты меня записал','как я записан','как я записана','какая у меня роль','мой профиль'):
+            return await show_profile(m,u)
+        if redis is not None:
+            normalized=' '.join(text.split())
+            rename=RENAME_REQUEST.fullmatch(normalized.rstrip('?!.'))
+            if rename or phrase in ('как изменить имя','хочу поменять имя','хочу изменить имя'):
+                if rename and (rename[1] or rename[2]):
+                    return await onboarding.consume(m,rename[1] or rename[2],{'step':'own_name'})
+                return await own_name(m)
+            alias=NAME_PREFIX.match(normalized)
+            if alias and not alias['intro']:
+                return await onboarding.consume(m,normalized,{'step':'own_name'})
+            note=NOTE_REQUEST.fullmatch(text.strip())
+            if note:
+                value=note[1].strip(' «»"')
+                return await onboarding.save_note(m,value) if value else await onboarding.ask(m,'profile_note',NOTE)
+            if phrase in ('удали заметку обо мне','удали мою заметку','удали заметку о себе'):
+                return await onboarding.save_note(m,None)
+        sections={
+            'главное меню':start, 'меню':start, 'расписание':schedule, 'расписание на неделю':schedule,
+            'сегодня':today, 'план на сегодня':today, 'что у меня сегодня':today, 'погода':weather_cmd,
+            'погода сегодня':weather_cmd, 'погода на сегодня':weather_cmd,
+            'покупки':shopping, 'список покупок':shopping, 'общий список покупок':shopping, 'что купить':shopping,
+            'поручения':tasks, 'мои поручения':tasks, 'список поручений':tasks,
+            'отчет':reports, 'отчеты':reports, 'настройки':preferences, 'напоминания':reminders, 'мои напоминания':reminders,
+            'согласования':approvals, 'согласования календаря':approvals, 'запросы на согласование':approvals,
+            'школьников':children, 'школьники':children, 'детей':children, 'моя семья':parents_screen, 'моих родителей':parents_screen,
+            'учебники':books, 'учебники семьи':books, 'уведомления':notifications, 'мои уведомления':notifications,
+            'приглашения':invitations, 'активные приглашения':invitations,
+            'помощь с уроками':homework, 'учеба':homework,
+        }
+        handler=sections.get(section)
+        if handler:
+            return await handler(m)
+        period=re.fullmatch(r'отчет(?:ы)? (?:за )?(день|неделю|месяц|сегодня)',section)
+        if period:
+            return await reports(m,period={'день':'day','сегодня':'day','неделю':'week','месяц':'month'}[period[1]])
+        dates=re.fullmatch(r'отчет (?:за период )?с (\d{4}-\d{2}-\d{2}) по (\d{4}-\d{2}-\d{2})',section)
+        if dates:
+            return await reports(m,period='custom',dates=dates.groups())
+        notice=re.fullmatch(r'(?:(недоставленные|отправленные|ожидающие|отмененные) )?уведомления(?:[ ,·]+страница (\d{1,5}))?',section)
+        if notice:
+            status={'недоставленные':'failed','отправленные':'sent','ожидающие':'pending','отмененные':'cancelled'}.get(notice[1])
+            return await notifications(m,filters=[x for x in (status,notice[2]) if x])
+        retry=re.fullmatch(r'повтори(?:ть)? доставку(?: уведомления)?\s+№?\s*(\d{1,10})',phrase)
+        if retry:
+            return await execute(m,lambda svc:svc.retry_notification(int(retry[1])))
+        decision=re.fullmatch(r'(согласуй|одобри|подтверди|отклони) (?:запрос|изменение календаря)\s+№?\s*(\d{1,10})',phrase)
+        if decision:
+            return await execute(m,lambda svc:svc.approve(int(decision[2]),decision[1]!='отклони'),views.action_screen)
+        done_request=re.fullmatch(r'(?:отметь поручение\s+№?\s*(\d{1,10}) выполненным|поручение\s+№?\s*(\d{1,10}) выполнено)',phrase)
+        if done_request:
+            return await execute(m,lambda svc:svc.done(int(done_request[1] or done_request[2])),views.action_screen)
+        task_review=re.fullmatch(r'(подтверди поручение|комментарий к поручению)\s+№?\s*(\d{1,10})(?:\s*[:—]\s*(.+))?',
+                                 text.strip(),re.I|re.S)
+        if task_review:
+            comment=task_review[3] or ''
+            oid=int(task_review[2])
+            if task_review[1].casefold().startswith('подтверди'):
+                return await execute(m,lambda svc:svc.confirm(oid,comment),views.action_screen)
+            if comment:
+                return await execute(m,lambda svc:svc.comment_task(oid,comment,source_message_id=m.message_id),views.action_screen)
+            return await m.answer('Напишите, например, «Комментарий к поручению №'+str(oid)+': Спасибо за помощь».')
+        if phrase in ('пригласи школьника','пригласи ребенка','пригласи ученика','пригласить школьника'):
+            return await issue_invitation(m,'child')
+        if phrase in ('пригласи родителя','пригласи второго родителя','пригласить родителя'):
+            return await issue_invitation(m,'parent')
+        revocation=re.fullmatch(r'отзови приглашение\s+№?\s*(\d{1,5})',phrase)
+        if revocation:
+            try:
+                raw_invites=await redis.get(f'ui:invites:{m.from_user.id}')
+                ids=json.loads(raw_invites) if raw_invites else []
+                index=int(revocation[1])-1
+                require(0<=index<len(ids),'Сначала напишите «Покажи приглашения», чтобы получить актуальный список.')
+                async with sessions.begin() as s:
+                    await Accounts(s,settings).revoke(m.from_user.id,ids[index])
+                await m.answer('Приглашение отозвано.')
+            except DomainError as exc:
+                await m.answer(str(exc))
+            return
+        selected=re.fullmatch(r'выбери (?:школьника|ребенка) (.+)',phrase)
+        if selected and u.role=='parent':
+            return await set_selected_child(m,selected[1])
+        if phrase in ('сбрось выбор школьника','сбросить выбор школьника'):
+            return await set_selected_child(m,None)
+        renamed=re.fullmatch(r'(?:измени|поменяй) имя (?:школьника|реб[её]нка) на (.+)',text.strip().rstrip('!.?'),re.I)
+        if renamed:
+            return await execute(m,lambda svc:rename_selected_child(svc,renamed[1]))
+        returned=re.fullmatch(r'верни поручение (.+?) на доработку',phrase)
+        if returned:
+            return await return_by_description(m,returned[1])
+        removed=re.fullmatch(r'(?:удали|удалить) учебник\s+(.+)',text.strip().rstrip('!.?'),re.I)
+        if removed:
+            return await book_delete(m,query=removed[1])
+        if phrase in ('удали мой аккаунт','удали мой профиль','удалить аккаунт','удали аккаунт','удали мою семью','удали семью','удалить семью'):
+            return await delete_request(m,'family' if 'семью' in phrase else 'account')
+        if phrase in ('очисти историю чата','очисти переписку','очистить историю чата','забудь наш разговор'):
+            return await forget(m)
+        voice_match=re.fullmatch(r'(включи|выключи|отключи|включить|выключить) озвучивание',phrase)
+        if voice_match:
+            async def change_voice(svc):
+                svc.u.voice_reply=voice_match[1].startswith('включ')
+                return 'Озвучивание включено.' if svc.u.voice_reply else 'Озвучивание выключено.'
+            return await execute(m,change_voice)
+        if section in ('мои планы','планы','сохраненные планы'):
+            return await plan_from_text(m,'plans')
+        if phrase in ('продолжи план с текущей датой','продолжить план с текущей датой'):
+            from app.agent.plans import Plans
+            async with sessions() as s: _,f=await account(m,s)
+            plans=await Plans(sessions,agent.journal,settings).list(u,f)
+            if len(plans)==1:
+                return await talk(m,f'/plan_resume {plans[0].id} today')
+            return await talk(m,'/plans')
+        for prefix,command in (('продолжи план','plan_resume'),('отмени план','plan_cancel'),
+                               ('пропусти шаг плана','plan_skip'),('ответить на вопрос плана','plan_answer')):
+            if phrase==prefix or phrase.startswith(prefix+' '):
+                return await plan_from_text(m,command,phrase[len(prefix):].strip(' «»"') or None)
+        if u.role=='child':
+            if section in ('мои занятия','занятия','учебные сессии'):
+                return await study_action(m,'list')
+            if phrase in ('отложи занятие','отложить занятие'):
+                return await pause_study(m)
+            lesson=phrases.study_action(phrase)
+            if lesson:
+                action,target=lesson
+                ident=int(target) if target and re.fullmatch(r'\d{1,10}',target) else None
+                return await study_action(m,action,ident,topic=target.strip('«»"') if target and ident is None else None)
+        calendar=re.fullmatch(r'(?:покажи\s+)?(?:только\s+)?семейный календарь(?: на (сегодня|завтра|\d{4}-\d{2}-\d{2}))?',phrase)
+        if calendar:
+            return await family_calendar(m,calendar[1])
+        if phrases.is_greeting(text): return await start(m)
+        if phrase in ('продолжить','продолжить просьбу','продолжить отложенную просьбу'):
+            return await talk(m,'/resume')
+        requested=re.fullmatch(r'продолжи(?:ть)? (?:отложенную )?просьбу (.+)',phrase)
+        if requested:
+            query=requested[1].strip(' «»"')
+            flows=await agent.flows.suspended(u)
+            matches=[row for row in flows if query in (
+                phrases.normalized(row.payload.get('source') or ''),
+                phrases.normalized(row.payload.get('remaining') or ''),
+                phrases.normalized(row.payload.get('args',{}).get('description') or ''),
+                phrases.normalized(row.payload.get('args',{}).get('title') or ''),
+            )]
+            return await talk(m,f'/resume {matches[0].id}' if len(matches)==1 else '/resume')
+        if phrase in ('отложи просьбу','отложить просьбу','отложи диалог'):
+            return await talk(m,'/pause')
+        if phrase in ('отмени просьбу','отменить просьбу','отмени диалог'):
+            return await talk(m,'/cancel')
+        new=re.fullmatch(r'(?:новая просьба|новый запрос)\s*[:—]\s*(.+)',text.strip(),re.I|re.S)
+        if new:
+            return await talk(m,'/new '+new[1])
+        await talk(m,text)
+
     @r.message(F.text)
     async def text_message(m:Message):
-        if m.text.startswith('/'): await m.answer('Неизвестная команда. /help')
-        elif not await ui_reply(m,m.text) and not await study_reply(m,m.text): await talk(m,m.text)
+        if m.text.startswith('/'): await m.answer('Напишите, что хотите сделать, обычным сообщением. Например, «Покажи поручения».')
+        else: await conversation(m,m.text)
     return r

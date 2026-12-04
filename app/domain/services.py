@@ -1,4 +1,7 @@
 import hashlib
+import hmac
+import base64
+import re
 from collections import Counter
 import secrets
 from datetime import date, datetime, time, timedelta, timezone
@@ -6,7 +9,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select, or_, and_, func, delete, update
 from sqlalchemy.dialects.postgresql import insert
 from app.domain.models import *
-from app.security import valid_city
+from app.security import redact_text, valid_city
 
 class DomainError(Exception):
     def __init__(self, message, code='error'):
@@ -43,7 +46,9 @@ async def materialize(s, task, family, day):
     due = datetime.combine(day,time.fromisoformat(task.local_time),ZoneInfo(family.timezone)).astimezone(timezone.utc)
     oid = (await s.execute(insert(TaskOccurrence).values(task_id=task.id,day=day,due_at=due,status='missed' if task.recurrence!='once' and day<datetime.now(ZoneInfo(family.timezone)).date() else 'active').on_conflict_do_nothing(index_elements=['task_id','day']).returning(TaskOccurrence.id))).scalar_one_or_none()
     if oid and task.reminder_minutes and due > now():
-        await enqueue(s,task.child_id,f'🐰 Поручение #{oid}: {task.description}',max(now(),due-timedelta(minutes=task.reminder_minutes)),f'task:{oid}',kind='task_reminder',child_id=task.child_id)
+        scheduled=max(now(),due-timedelta(minutes=task.reminder_minutes))
+        await enqueue(s,task.child_id,f'🛰️ Поручение #{oid}: {task.description}',scheduled,f'task:{oid}',kind='task_reminder',child_id=task.child_id)
+        return scheduled.astimezone(ZoneInfo(family.timezone))
 
 async def recover_task(s,task,family,today,days):
     if task.recurrence=='once':
@@ -95,7 +100,7 @@ class Accounts:
         f=await self.s.get(Family,u.family_id,with_for_update=True); require(f)
         u=await self.s.get(User,uid,populate_existing=True); require(u and u.family_id==f.id and u.role=='parent')
         return u,f
-    async def invite(self,uid,role):
+    async def invite(self,uid,role,*,token=None):
         u,f=await self.parent_family(uid); require(role in ('child','parent'))
         live=(Invite.family_id==f.id,Invite.used.is_(False),Invite.revoked.is_(False),Invite.expires_at>now())
         count=await self.s.scalar(select(func.count()).select_from(Invite).where(*live))
@@ -105,9 +110,26 @@ class Accounts:
             require(role=='child','В демосемье только один проверяющий-родитель.')
             members=await self.s.scalar(select(func.count()).select_from(User).where(User.family_id==f.id))
             require(members+count<getattr(self.settings,'demo_max_members',2),'Лимит демосемьи достигнут.')
-        token=secrets.token_urlsafe(18)
+        token=token or secrets.token_urlsafe(18)
         self.s.add(Invite(digest=hashlib.sha256(token.encode()).hexdigest(),family_id=u.family_id,role=role,creator_id=u.id,expires_at=now()+timedelta(minutes=30)))
         return token
+    def _agent_invite_token(self,ticket):
+        # Only a server-side key can turn a delivery ticket into a bearer code.
+        require(isinstance(ticket,str) and re.fullmatch(r'[0-9a-f]{32}',ticket),'Некорректное приглашение.')
+        key=self.settings.bot_token.get_secret_value() if self.settings is not None else ''
+        require(key,'Создание приглашения временно недоступно.')
+        digest=hmac.new(key.encode(),b'sputnik:invite:v1:'+ticket.encode(),hashlib.sha256).digest()[:18]
+        return base64.urlsafe_b64encode(digest).decode('ascii')
+    async def agent_invite(self,uid,role):
+        ticket=secrets.token_hex(16)
+        await self.invite(uid,role,token=self._agent_invite_token(ticket))
+        return {'delivery_ticket':ticket,'role':role}
+    async def deliver_agent_invite(self,uid,ticket):
+        u,f=await self.parent_family(uid)
+        token=self._agent_invite_token(ticket)
+        row=await self.s.get(Invite,hashlib.sha256(token.encode()).hexdigest())
+        require(row and row.family_id==f.id and row.creator_id==u.id and not row.used and not row.revoked and row.expires_at>now(),'Приглашение уже недоступно. Создайте новое.','not_found')
+        return token,row.role
     async def invitations(self,uid):
         _,f=await self.parent_family(uid)
         rows=(await self.s.scalars(select(Invite).where(Invite.family_id==f.id,Invite.expires_at>now(),Invite.used.is_(False),Invite.revoked.is_(False)).order_by(Invite.created_at.desc()))).all()
@@ -118,10 +140,16 @@ class Accounts:
         rows=(await self.s.scalars(select(Invite).where(Invite.family_id==f.id,Invite.digest.startswith(ident)).with_for_update())).all()
         require(len(rows)==1 and not rows[0].used and not rows[0].revoked and rows[0].expires_at>now(),'Приглашение недоступно.')
         rows[0].revoked=True
+    async def invite_role(self,digest):
+        inv=await self.s.get(Invite,digest)
+        require(inv and not inv.used and not inv.revoked and inv.expires_at>now(),
+                'Приглашение уже использовано, отозвано или истекло. Попросите у родителя новую ссылку.')
+        return inv.role
     async def join(self,uid,name,token,grade=None):
-        require(not await self.s.get(User,uid),'Аккаунт уже зарегистрирован.')
         require(isinstance(token,str) and 1<=len(token)<=128,'Код недействителен или истек.')
-        digest=hashlib.sha256(token.encode()).hexdigest()
+        return await self.join_by_digest(uid,name,hashlib.sha256(token.encode()).hexdigest(),grade)
+    async def join_by_digest(self,uid,name,digest,grade=None):
+        require(not await self.s.get(User,uid),'Аккаунт уже зарегистрирован.')
         # Lock family before invite, consistent with invite/revoke/delete.
         first=await self.s.get(Invite,digest); require(first,'Код недействителен или истек.')
         f=await self.s.get(Family,first.family_id,with_for_update=True); require(f,'Код недействителен или истек.')
@@ -148,8 +176,18 @@ class Services:
         self.s=s; self.u=user; self.f=family; self.recovery_days=recovery_days
     @property
     def today(self): return datetime.now(ZoneInfo(self.f.timezone)).date()
-    def parent(self): require(self.u.role=='parent')
-    def child(self): require(self.u.role=='child')
+    def parent(self): require(self.u.role=='parent','С этим может помочь родитель в Спутнике.','forbidden')
+    def child(self): require(self.u.role=='child','Это действие выполняет школьник со своего аккаунта.','forbidden')
+    async def create_invitation(self,invite_role,settings=None):
+        self.parent()
+        return await Accounts(self.s,settings).agent_invite(self.u.id,invite_role)
+    async def get_invitations(self):
+        self.parent()
+        return await Accounts(self.s).invitations(self.u.id)
+    async def revoke_invitation(self,invitation_id):
+        self.parent()
+        await Accounts(self.s).revoke(self.u.id,invitation_id)
+        return {'status':'revoked'}
     async def children(self):
         self.parent()
         rows=(await self.s.scalars(select(User).join(ParentChildLink,ParentChildLink.child_id==User.id).where(ParentChildLink.parent_id==self.u.id,User.family_id==self.f.id,User.role=='child'))).all()
@@ -201,12 +239,33 @@ class Services:
             if counts[key]>1: label=f'{label} ({seen[key]})'
             result.append({'id':user.public_id,'label':label,'name':user.name,'alias':link.parent_alias})
         return result
+    async def family_members(self):
+        profile={'label':self.u.name,'role':self.u.role}
+        if self.u.role=='child':
+            profile['grade']=self.u.grade
+            parents=[{'label':x['label'],'role':'parent'} for x in await self.parent_profiles()]
+            return {'you':profile,'members':parents,'scope':'linked_parents'}
+        children=[{'label':x['label'],'role':'child','grade':x['grade']} for x in await self.children()]
+        parents=(await self.s.scalars(select(User.name).where(
+            User.family_id==self.f.id,User.role=='parent',User.id!=self.u.id,
+        ).order_by(User.name,User.id))).all()
+        return {'you':profile,'members':[{'label':name,'role':'parent'} for name in parents]+children,'scope':'family'}
     async def rename_self(self,name):
         name=child_name(name)
-        actor=await self.s.get(User,self.u.id,with_for_update=True)
-        require(actor and actor.family_id==self.f.id and actor.role==self.u.role)
+        actor=await self.lock_own_profile()
         actor.name=name
         return name
+    async def lock_own_profile(self):
+        actor=await self.s.get(User,self.u.id,with_for_update=True)
+        require(actor and actor.family_id==self.f.id and actor.role==self.u.role)
+        return actor
+    async def save_profile_note(self,note):
+        if note is not None:
+            note=' '.join(note.split())
+            require(1<=len(note)<=160 and note.isprintable() and redact_text(note)==note,
+                    'Подойдёт короткая заметка без контактов, адресов и ссылок. Например, «люблю рисовать».')
+        actor=await self.lock_own_profile()
+        actor.profile_note=note
     async def set_parent_alias(self,parent_id,alias):
         self.child()
         row=(await self.s.execute(select(User,ParentChildLink).join(ParentChildLink,ParentChildLink.parent_id==User.id)
@@ -262,6 +321,24 @@ class Services:
         return await self.write_diary('lesson',day,subject,child_id,clock,end_clock,entry_id=entry_id)
     async def save_homework(self,day,subject,content,child_id=None,entry_id=None):
         return await self.write_diary('homework',day,subject,child_id,content=content,entry_id=entry_id)
+    async def diary_transfer_snapshot(self,entry_id,child_id):
+        self.parent(); target=await self.target(child_id)
+        entry=await self.diary_target(entry_id)
+        require(target!=entry.child_id,'Запись уже у этого школьника.','conflict')
+        require(entry.kind in ('lesson','homework') and entry.day>self.today,
+                'Перенести можно только будущую запись дневника. Историю и результаты обучения не переносим.','conflict')
+        duplicate=await self.s.scalar(select(DiaryEntry.id).where(DiaryEntry.child_id==target,
+            DiaryEntry.day==entry.day,DiaryEntry.kind==entry.kind,DiaryEntry.subject==entry.subject,
+            DiaryEntry.clock==entry.clock,DiaryEntry.end_clock==entry.end_clock,DiaryEntry.content==entry.content).limit(1))
+        require(duplicate is None,'У другого школьника уже есть такая запись.','conflict')
+        source=await self.s.get(User,entry.child_id); dest=await self.s.get(User,target)
+        snapshot=[entry.id,entry.child_id,target,str(entry.day),entry.kind,entry.subject,entry.clock,entry.end_clock,entry.content,source.name,dest.name]
+        return entry,target,source.name,dest.name,snapshot
+    async def reassign_diary(self,entry_id,child_id):
+        entry,target,source,dest,_=await self.diary_transfer_snapshot(entry_id,child_id)
+        entry.child_id=target; await self.s.flush()
+        return {'id':entry.id,'description':entry.subject,'from_child':source,'to_child':dest,'day':str(entry.day)}
+
     async def delete_diary(self,entry_id):
         entry=await self.diary_target(entry_id); await self.s.delete(entry); await self.s.flush()
         return {'id':entry_id,'action':'delete'}
@@ -290,8 +367,36 @@ class Services:
         require(start>=self.today,'Дата не может быть в прошлом.'); require(recurrence in ('once','daily','weekly','weekdays')); require(0<=reminder<=10080)
         require(recurrence!='weekdays' or (weekdays and all(0<=d<=6 for d in weekdays)),'Нужны дни недели 0–6.')
         t=Task(family_id=self.f.id,creator_id=self.u.id,child_id=cid,description=description[:400],start_date=start,recurrence=recurrence,weekdays=weekdays or [],local_time=clock[:5],reminder_minutes=reminder)
-        self.s.add(t); await self.s.flush(); await materialize(self.s,t,self.f,start)
-        return {'task_id':t.id,'description':t.description}
+        self.s.add(t); await self.s.flush()
+        scheduled=await materialize(self.s,t,self.f,start)
+        child=await self.s.get(User,cid)
+        return {'task_id':t.id,'description':t.description,'child':child.name if child else None,
+                'day':day,'clock':clock,'recurrence':recurrence,'reminder_minutes':reminder,
+                'reminder_at':scheduled.isoformat() if scheduled else None}
+    async def latest_task_reminder(self):
+        self.parent()
+        task=await self.s.scalar(select(Task).join(ParentChildLink, ParentChildLink.child_id==Task.child_id).where(
+            Task.family_id==self.f.id, Task.creator_id==self.u.id, ParentChildLink.parent_id==self.u.id,
+        ).order_by(Task.id.desc()).limit(1))
+        if not task:
+            return 'У вас пока нет поручения, по которому я могу проверить напоминание.'
+        notice=await self.s.scalar(select(Notification).join(TaskOccurrence,
+            Notification.dedupe_key==func.concat('task:',TaskOccurrence.id),
+        ).where(TaskOccurrence.task_id==task.id, Notification.recipient_id==task.child_id,
+                Notification.kind=='task_reminder').order_by(TaskOccurrence.day.desc()).limit(1))
+        subject=f'По поручению «{task.description}»'
+        if not notice:
+            return f'{subject} нет записи об отправке или запланированном напоминании.'
+        if notice.status=='sent':
+            return f'{subject} напоминание отправлено в Telegram.'
+        if notice.status=='pending':
+            if notice.due_at<=now():
+                return f'{subject} напоминание в очереди на отправку.'
+            scheduled=notice.due_at.astimezone(ZoneInfo(self.f.timezone))
+            return f'{subject} напоминание запланировано на {scheduled:%d.%m в %H:%M}.'
+        if notice.status=='failed':
+            return f'{subject} доставить напоминание не удалось.'
+        return f'{subject} напоминание отменено.'
     async def linked_child(self,uid):
         child=await self.s.get(User,uid)
         require(child and child.role=='child' and child.family_id==self.f.id)
@@ -308,7 +413,7 @@ class Services:
         if o.status=='done' or o.status=='confirmed': return {'id':oid,'status':o.status}
         require(o.status=='active' and (t.recurrence=='once' or o.day==self.today or o.attempt>0),'Срок регулярного поручения прошел.'); o.status='done'; o.completed_at=now()
         await cancel_pending(self.s,f'task:{oid}')
-        for pid in await self.parents(): await enqueue(self.s,pid,f'🐰 Выполнено #{oid}: {t.description}. {o.completed_at.astimezone(ZoneInfo(self.f.timezone)):%H:%M}.',key=f'done:{oid}:{pid}'+(f':{o.attempt}' if o.attempt else ''),kind='task_done' if t.recurrence=='once' else 'recurring_done',child_id=t.child_id)
+        for pid in await self.parents(): await enqueue(self.s,pid,f'🛰️ Выполнено #{oid}: {t.description}. {o.completed_at.astimezone(ZoneInfo(self.f.timezone)):%H:%M}.',key=f'done:{oid}:{pid}'+(f':{o.attempt}' if o.attempt else ''),kind='task_done' if t.recurrence=='once' else 'recurring_done',child_id=t.child_id)
         return {'id':oid,'status':o.status}
     async def confirm(self,oid,comment='',attempt=None):
         self.parent(); o,t=await self.occurrence(oid); require(attempt is None or o.attempt==attempt,'Кнопка устарела. /tasks'); require(o.status in ('done','confirmed'),'Школьник еще не отметил выполнение.')
@@ -350,6 +455,82 @@ class Services:
     async def skip(self,oid):
         self.parent(); o,t=await self.occurrence(oid); require(o.status=='active'); o.status='skipped'; await cancel_pending(self.s,f'task:{oid}')
         return {'id':oid,'status':o.status}
+    async def transferable_tasks(self):
+        """List all active family tasks, including future ones; no materialization on read."""
+        self.parent()
+        children=await self.children()
+        ids={await self.target(c['id']):c['label'] for c in children}
+        rows=(await self.s.scalars(select(Task).where(Task.family_id==self.f.id,
+            Task.child_id.in_(ids),Task.active.is_(True)).order_by(Task.id).limit(100))).all()
+        return [{'task_id':t.id,'description':t.description,'child':ids[t.child_id],
+                 'day':t.start_date.isoformat(),'clock':t.local_time,'recurrence':t.recurrence} for t in rows]
+
+    async def transfer_snapshot(self,task_id,child_id):
+        self.parent()
+        target=await self.target(child_id)
+        t=await self.s.get(Task,task_id,with_for_update=True,populate_existing=True)
+        require(t and t.family_id==self.f.id and t.active,'Поручение недоступно.','not_found')
+        await self.linked_child(t.child_id)
+        require(t.child_id!=target,'Поручение уже назначено этому школьнику.','conflict')
+        rows=(await self.s.scalars(select(TaskOccurrence).where(TaskOccurrence.task_id==t.id)
+              .order_by(TaskOccurrence.id).with_for_update())).all()
+        # Do not transfer a pending review or an in-progress rework. Parents may
+        # finish reviewing it first; historical completed rows stay on the old task.
+        require(not any(o.status=='done' or o.status=='active' and o.attempt for o in rows),
+                'Сначала завершите проверку или доработку поручения.','conflict')
+        active=[o for o in rows if o.status=='active']
+        require(t.recurrence in ('once','daily','weekly','weekdays') and (t.recurrence!='weekdays' or t.weekdays and all(0<=d<=6 for d in t.weekdays)), 'Некорректное правило повторения.','conflict')
+        if t.recurrence=='once':
+            require(not rows or len(rows)==1 and rows[0].status=='active',
+                    'Выполненное или закрытое поручение переносить нельзя.','conflict')
+            require(t.start_date>=self.today,'Просроченное поручение нельзя переназначить без нового срока.','conflict')
+        else:
+            require(not any(o.day<self.today for o in active),
+                    'Сначала обработайте просроченные экземпляры.','conflict')
+        # A future skipped occurrence must not be silently recreated for the new child.
+        require(not any(o.day>self.today and o.status!='active' for o in rows),
+                'В серии есть измененные будущие экземпляры. Создайте новое поручение явно.','conflict')
+        # Start on the next original matching day; never restart the weekly cadence.
+        start=max(t.start_date,self.today)
+        occupied={o.day for o in rows if o.status!='active'}
+        while not matches(t,start) or start in occupied:
+            require(t.recurrence!='once','Поручение уже закрыто.','conflict')
+            start+=timedelta(days=1)
+        if datetime.combine(start,time.fromisoformat(t.local_time),ZoneInfo(self.f.timezone))<=now():
+            require(t.recurrence!='once','Срок поручения прошел. Укажите новый срок отдельным запросом.','conflict')
+            start+=timedelta(days=1)
+            while not matches(t,start) or start in occupied: start+=timedelta(days=1)
+        # Don't cancel today's overdue active instance by transferring it to a future day.
+        require(not any(o.day<start for o in active),'Сначала закройте текущий экземпляр поручения.','conflict')
+        source=await self.s.get(User,t.child_id); dest=await self.s.get(User,target)
+        snapshot=[t.id,t.child_id,target,t.description,t.start_date.isoformat(),t.recurrence,t.weekdays,
+                  t.local_time,t.reminder_minutes,start.isoformat(),source.name,dest.name,
+                  [[o.id,o.day.isoformat(),o.status,o.attempt,o.due_at.isoformat()] for o in rows]]
+        return t,active,target,start,source.name,dest.name,snapshot
+
+    async def reassign_task(self,task_id,child_id):
+        t,active,target,start,source,dest,_=await self.transfer_snapshot(task_id,child_id)
+        # Clone instead of mutating Task.child_id: reports, comments and completed
+        # occurrences remain attributable to the original child.
+        new=Task(family_id=t.family_id,creator_id=self.u.id,child_id=target,
+                 description=t.description,start_date=start,recurrence=t.recurrence,
+                 weekdays=list(t.weekdays),local_time=t.local_time,reminder_minutes=t.reminder_minutes)
+        self.s.add(new); t.active=False
+        for o in active:
+            o.status='cancelled'
+            await cancel_pending(self.s,f'task:{o.id}')
+        await self.s.flush()
+        # Materialize the first occurrence and normal future horizon, on the new ID.
+        await materialize(self.s,new,self.f,start)
+        await recover_task(self.s,new,self.f,self.today,self.recovery_days)
+        await enqueue(self.s,t.child_id,f'Поручение «{t.description}» переназначено родителем.',
+                      key=f'task-transfer:{t.id}:from',kind='task_comment',child_id=t.child_id)
+        await enqueue(self.s,target,f'Новое поручение: {t.description}, с {start:%d.%m.%Y} до {t.local_time}.',
+                      key=f'task-transfer:{t.id}:to',kind='task_comment',child_id=target)
+        return {'old_task_id':t.id,'task_id':new.id,'description':t.description,
+                'from_child':source,'to_child':dest,'effective_from':start.isoformat(),
+                'clock':t.local_time,'recurrence':t.recurrence,'reminder_minutes':t.reminder_minutes}
+
     async def cancel_task(self,task_id):
         self.parent(); t=await self.s.get(Task,task_id,with_for_update=True); require(t and t.family_id==self.f.id); await self.linked_child(t.child_id)
         if t.active: await recover_task(self.s,t,self.f,self.today,self.recovery_days)
@@ -410,6 +591,95 @@ class Services:
             if self.u.role=='child':
                 for pid in await self.parents(): await enqueue(self.s,pid,f'🛒 Куплено: {x.title}',key=f'shop:{x.id}:{pid}',kind='shopping_done',child_id=self.u.id)
         return {'id':item_id,'action':action,'title':x.title}
+    async def change_self_name(self, name):
+        return {'name': await self.rename_self(name)}
+
+    async def change_child_name(self, name, child_id=None):
+        self.parent()
+        child = await self.s.get(User, await self.target(child_id), with_for_update=True)
+        child.name = child_name(name)
+        return {'name': child.name}
+
+    async def set_selected_child(self, child_id=None):
+        await self.select_child(child_id)
+        return {'selected_child': child_id}
+
+    async def set_voice_reply(self, enabled):
+        actor = await self.lock_own_profile()
+        actor.voice_reply = enabled
+        return {'enabled': enabled}
+
+    async def cancel_pending_action(self):
+        rows = (await self.s.scalars(select(DialogFlow).where(DialogFlow.user_id==self.u.id,
+            DialogFlow.family_id==self.f.id, DialogFlow.active.is_(True), DialogFlow.event_change_id.is_(None))
+            .with_for_update())).all()
+        for row in rows:
+            row.status='CANCELLED'; row.active=False; row.revision+=1; row.updated_at=now()
+        return {'cancelled_count': len(rows)}
+
+    async def shopping_batch(self, action, scope, item_ids=None):
+        require(action in ('buy','unbuy','delete'))
+        await self.lock_shopping()
+        rows = await self.shopping_selection(scope, item_ids)
+        changed = [r for r in rows if action == 'delete' or r['purchased'] != (action == 'buy')]
+        if changed:
+            ids = [r['id'] for r in changed]
+            query = ShoppingItem.family_id == self.f.id, ShoppingItem.id.in_(ids)
+            if action == 'delete':
+                await self.s.execute(delete(ShoppingItem).where(*query))
+            else:
+                await self.s.execute(update(ShoppingItem).where(*query).values(purchased=action == 'buy'))
+                if action == 'buy' and self.u.role == 'child':
+                    for pid in await self.parents():
+                        for row in changed:
+                            await enqueue(self.s,pid,f"🛒 Куплено: {row['title']}",key=f"shop:{row['id']}:{pid}",kind='shopping_done',child_id=self.u.id)
+        return {'action': action, 'affected_count': len(changed), 'matched_count': len(rows),
+                'items': [r['title'] for r in changed], 'remaining_count': len(await self.shopping())}
+
+    async def shopping_selection(self, scope, item_ids=None):
+        require(scope in ('all', 'purchased', 'unpurchased', 'ids'))
+        rows = await self.shopping()
+        if scope == 'ids':
+            require(item_ids and len(set(item_ids)) == len(item_ids), 'Укажите уникальные позиции.')
+            selected = [r for r in rows if r['id'] in item_ids]
+            require(len(selected) == len(item_ids), 'Некоторые позиции недоступны.', 'not_found')
+            return selected
+        require(not item_ids, 'ID допустимы только для scope=ids.')
+        return rows if scope == 'all' else [r for r in rows if r['purchased'] == (scope == 'purchased')]
+
+    async def message_recipient(self, member_id):
+        if self.u.role == 'parent':
+            # target() checks the parent-child link and current family.
+            uid = await self.target(member_id)
+        else:
+            uid = await self.parent_actor(member_id)
+        recipient = await self.s.get(User, uid)
+        require(recipient and recipient.family_id == self.f.id and recipient.id != self.u.id)
+        return recipient
+
+    async def send_family_message(self, member_id, message, send_at=None):
+        recipient = await self.message_recipient(member_id)
+        require(message.strip() and len(message) <= 1500, 'Укажите сообщение до 1500 символов.')
+        due = local_dt(send_at,self.f.timezone) if send_at else now()
+        require(not send_at or due > now(), 'Время отправки уже прошло.')
+        # Transactional outbox: no Telegram API call inside an agent write transaction.
+        row = Notification(due_at=due, recipient_id=recipient.id, text=f'🛰️ Сообщение от {self.u.name}:\n{message}',
+                           kind='family_message', status='pending',
+                           dedupe_key=f'family-message:{self.u.id}:{secrets.token_hex(16)}',
+                           subject_child_id=recipient.id if recipient.role == 'child' else self.u.id)
+        self.s.add(row)
+        await self.s.flush()
+        return {'notification_id': row.id, 'recipient': recipient.name, 'status': 'queued', 'message': message, 'due_at': due.astimezone(ZoneInfo(self.f.timezone)).isoformat()}
+
+    async def family_message_status(self, notification_id):
+        row = await self.s.get(Notification, notification_id)
+        require(row and row.kind == 'family_message' and row.dedupe_key and
+                row.dedupe_key.startswith(f'family-message:{self.u.id}:'), 'Сообщение не найдено.', 'not_found')
+        recipient = await self.s.get(User, row.recipient_id)
+        require(recipient and (await self.message_recipient(recipient.public_id)).id == recipient.id)
+        return {'notification_id': row.id, 'recipient': recipient.name, 'status': row.status,
+                'sent_at': row.sent_at.isoformat() if row.sent_at else None}
+
     async def events(self,day,days=1,calendar='both',child_id=None):
         require(1<=days<=7 and calendar in ('both','school','family')); start=local_dt(day+'T00:00',self.f.timezone); end=local_dt((date.fromisoformat(day)+timedelta(days=days)).isoformat()+'T00:00',self.f.timezone)
         cond=[]; labels={}
@@ -437,6 +707,24 @@ class Services:
             await self.target(child.public_id)
         else: require(e.calendar=='family' and e.child_id is None)
         return e
+    async def event_transfer_snapshot(self,event_id,child_id):
+        self.parent(); target=await self.target(child_id)
+        e=await self.calendar_target(event_id)
+        require(e.calendar=='school' and e.child_id!=target and e.starts_at>now(),
+                'Можно перенести только будущее личное событие другому школьнику.','conflict')
+        require(e.creator_id==self.u.id,'Переназначить событие может только создавший его родитель.','forbidden')
+        pending=await self.s.scalar(select(EventChange.id).where(EventChange.event_id==e.id,EventChange.status=='pending',EventChange.expires_at>now()).limit(1))
+        require(pending is None,'Сначала завершите согласование события.','conflict')
+        source=await self.s.get(User,e.child_id); dest=await self.s.get(User,target)
+        return e,target,source.name,dest.name,[e.id,e.child_id,target,e.version,e.title,e.starts_at.isoformat(),e.reminder_minutes,source.name,dest.name]
+    async def reassign_event(self,event_id,child_id):
+        e,target,source,dest,_=await self.event_transfer_snapshot(event_id,child_id)
+        old=e.child_id; e.child_id=target; e.version+=1
+        await cancel_pending(self.s,f'event:{e.id}:',prefix=True)
+        await enqueue(self.s,old,f'Событие «{e.title}» переназначено родителем.',key=f'event-transfer:{e.id}:{e.version}:from',kind='calendar_result',child_id=old)
+        await enqueue(self.s,target,f'Новое личное событие: {e.title} ({e.starts_at.astimezone(ZoneInfo(self.f.timezone)):%d.%m %H:%M}).',key=f'event-transfer:{e.id}:{e.version}:to',kind='calendar_result',child_id=target)
+        return {'id':e.id,'description':e.title,'from_child':source,'to_child':dest,'day':e.starts_at.astimezone(ZoneInfo(self.f.timezone)).strftime('%d.%m.%Y %H:%M')}
+
     async def pending_event_changes(self):
         rows=(await self.s.execute(select(EventChange,Event).join(Event).where(
             Event.family_id==self.f.id,EventChange.status=='pending',EventChange.expires_at>now(),
@@ -472,7 +760,7 @@ class Services:
                     expected_version=e.version,expires_at=now()+timedelta(hours=approval_hours)); self.s.add(c); await self.s.flush()
                 before=e.starts_at.astimezone(ZoneInfo(self.f.timezone)).strftime('%d.%m %H:%M')
                 after=dt.astimezone(ZoneInfo(self.f.timezone)).strftime('%d.%m %H:%M') if dt else 'отмена'
-                await enqueue(self.s,creator.id,f'Запрос №{c.id}: «{e.title}»\nБыло: {before}\nБудет: {after}\n/approve {c.id} или /reject {c.id}',key=f'event-change:{c.id}',kind='calendar_request',child_id=self.u.id if self.u.role=='child' else e.child_id)
+                await enqueue(self.s,creator.id,f'📅 «{e.title}» · запрос №{c.id}\nБыло: {before}\nПредложено: {after}\n\nНапишите «Согласуй запрос №{c.id}» или «Отклони запрос №{c.id}».',key=f'event-change:{c.id}',kind='calendar_request',child_id=self.u.id if self.u.role=='child' else e.child_id)
             return {'pending_approval':c.id,'title':e.title,'expires_at':c.expires_at.isoformat()}
         if action=='cancel': e.cancelled=True
         else: e.starts_at=dt

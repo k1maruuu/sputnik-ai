@@ -1,3 +1,4 @@
+from app.agent.clarification import parse_slot
 """Composite scenarios with real SQLAlchemy queries, synthetic data and mocked APIs."""
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -11,9 +12,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 from pydantic import ValidationError
 
-from app.agent.clarification import parse_slot
-from app.agent.orchestrator import render
-from app.agent.router import Route
+from app.agent.receipts import render
 from app.agent.state import Flows
 from app.agent.tools import Registry, TOOLS, READ_ONLY
 from app.config import Settings
@@ -28,6 +27,7 @@ from app.scheduler import tick, valid_notification
 class AsyncFacade:
     def __init__(self,db): self.db=db
     def add(self,x): self.db.add(x)
+    def add_all(self,x): self.db.add_all(x)
     async def get(self,*a,**kw):
         x=self.db.get(*a,**kw)
         # SQLite does not preserve tzinfo; the production PostgreSQL columns do.
@@ -61,7 +61,7 @@ def family():
                 if isinstance(value,datetime) and value.tzinfo is None:
                     set_committed_value(obj,field,value.replace(tzinfo=timezone.utc))
         s=AsyncFacade(db)
-        settings=Settings(_env_file=None,large_model_enabled=False)
+        settings=Settings(_env_file=None)
         llm=SimpleNamespace(settings=settings,budget_mode=AsyncMock(return_value='normal'),json=AsyncMock())
         tutor=Tutor(llm,SimpleNamespace(retrieve=AsyncMock(return_value=[])))
         registry=Registry(PostgresDiaryProvider,tutor,settings)
@@ -71,14 +71,6 @@ def family():
     engine.dispose()
 
 
-def test_route_and_tool_scopes():
-    assert Route(groups=['family'],complexity='complex',needs_tools=True,scenario='school_plan').workflow=='independent_reads'
-    assert Route(groups=['family'],complexity='complex',needs_tools=True,workflow='independent_reads',scenario='after_school').workflow=='dependent'
-    with pytest.raises(ValidationError): Route(groups=['calendar'],complexity='complex',needs_tools=True,scenario='after_school')
-    assert 'get_school_plan' in READ_ONLY and 'create_task_after_school' not in READ_ONLY
-    assert TOOLS['create_task_after_school'].roles==('parent',)
-    assert TOOLS['prepare_diary_lesson'].roles==('child',)
-    assert parse_slot('offset_minutes','60',datetime.now().date())[0]==60
 
 
 async def test_preparation_joins_sources_and_filters_tasks(family,monkeypatch):
@@ -105,7 +97,7 @@ async def test_preparation_joins_sources_and_filters_tasks(family,monkeypatch):
     assert {x['description'] for x in item['tasks']}=={'На завтра','Ежедневное','Просроченное','Старая серия'}
     assert next(x for x in item['tasks'] if x['description']=='Старая серия')['due'].startswith(day)
     text=format_plan(plan)
-    assert all(x in text for x in ('Семейное событие','Шапка и варежки','Подготовь учебные материалы','просрочено'))
+    assert all(x in text for x in ('Семейное событие','Шапка и варежки','К урокам пригодятся материалы','просрочено'))
     assert len(db.scalars(select(TaskOccurrence)).all())==before  # read only, no materialization
     with pytest.raises(DomainError): await registry.execute(c,'get_school_plan',{'day':day,'child_id':outsider.u.public_id})
     monkeypatch.setattr('app.domain.workflows.weather',AsyncMock(side_effect=DomainError('weather unavailable')))
@@ -113,6 +105,11 @@ async def test_preparation_joins_sources_and_filters_tasks(family,monkeypatch):
     assert partial['unavailable']==['Погода'] and partial['children'][0]['homework']
     assert 'План неполный' in render('get_school_plan',partial)
     llm.json.assert_not_awaited()
+    monkeypatch.setattr('app.domain.workflows.weather',AsyncMock(return_value=None))
+    partial=await school_plan(c,day)
+    assert partial['unavailable']==['Погода'] and partial['weather'] is None
+    assert partial['children'][0]['homework']
+    assert 'План неполный' in render('get_school_plan',partial)
 
 
 async def test_after_school_uses_end_time_and_enqueues(family):
@@ -130,17 +127,6 @@ async def test_after_school_uses_end_time_and_enqueues(family):
     with pytest.raises(DomainError): await registry.execute(p,'create_task_after_school',{'day':day,'description':'Чужой','offset_minutes':60,'child_id':outsider.u.public_id})
 
 
-async def test_no_lessons_requires_saved_clarification(family):
-    db,s,p,c,outsider,registry,flows,llm=family
-    day=str(p.today+timedelta(days=1)); args={'day':day,'description':'Убраться','offset_minutes':60,'clock':'11:00'}
-    # Even a clock invented by the controller cannot bypass the human clarification.
-    pending,validated=await flows.prepare(p,'create_task_after_school',args)
-    assert validated is None and 'нет времени окончания уроков' in pending['message']
-    assert not db.scalars(select(Task)).all()
-    result=await flows.intercept(p,'17:00','request-2')
-    assert result['final_status']=='completed' and '17:00' in result['message']
-    assert len(db.scalars(select(Task)).all())==1
-    assert db.scalar(select(Task)).local_time=='17:00'
 
 
 async def test_diary_failure_blocks_dependent_write(family,monkeypatch):
@@ -151,24 +137,6 @@ async def test_diary_failure_blocks_dependent_write(family,monkeypatch):
     assert not db.scalars(select(Task)).all()
 
 
-async def test_diary_lesson_choice_rag_and_parent_report(family):
-    db,s,p,c,outsider,registry,flows,llm=family
-    day=str(p.today+timedelta(days=1))
-    await p.save_homework(day,'Математика','Повторить дроби')
-    second=await p.save_homework(day,'Математика','Повторить проценты')
-    args={'day':day,'subject':'Математика','count':2,'homework_id':second['id']}
-    pending,validated=await flows.prepare(c,'prepare_diary_lesson',args)
-    assert validated is None and 'Повторить дроби' in pending['message'] and 'Повторить проценты' in pending['message']
-    assert not db.scalars(select(HomeworkSession)).all()
-    llm.json.side_effect=[{'topic':'Проценты'},{'subject':'Математика','explanation':'Проценты — сотые доли.', 'questions':[{'question':'Что такое процент?','criterion':'Сотая доля'},{'question':'Что такое 50%?','criterion':'Половина'}]}]
-    result=await flows.intercept(c,'2','study-request')
-    assert result['final_status']=='completed' and 'Материалы учебника не найдены' in result['message']
-    session=db.scalar(select(HomeworkSession)); assert session.topic=='Проценты'
-    assert registry.tutor.rag.retrieve.await_args.args[-1]=='Математика Проценты'
-    llm.json.side_effect=None; llm.json.return_value={'points':[2,2],'feedback':'Верно','recommendations':'Продолжай'}
-    await registry.tutor.ready(c,session.id); await registry.tutor.submit(c,session.id,1,'Сотая доля'); await registry.tutor.submit(c,session.id,2,'Половина'); await registry.tutor.evaluate(c,session.id)
-    assert {n.recipient_id for n in db.scalars(select(Notification)).all()}=={11,12}
-    with pytest.raises(DomainError): await registry.execute(outsider,'prepare_diary_lesson',args)
 
 
 async def test_morning_summary_independent_and_editable(family):
@@ -224,7 +192,7 @@ async def test_unknown_topic_does_not_create_learning_session(family):
     with pytest.raises(DomainError,match='Тема в дневнике не указана'):
         await registry.execute(c,'prepare_diary_lesson',{'day':day,'subject':'Математика'})
     assert not db.scalars(select(HomeworkSession)).all()
-    registry.tutor.rag.retrieve.assert_not_awaited()
+    assert llm.json.await_count == 1
 
 
 async def test_scheduler_queues_and_deduplicates_daily_summary(family,monkeypatch):
@@ -249,11 +217,12 @@ async def test_diary_lesson_preserves_rag_source(family):
     day=str(p.today+timedelta(days=1))
     await p.save_homework(day,'Математика','Повторить дроби')
     registry.tutor.rag.retrieve.return_value=[{'title':'Синтетический учебник','page':4,'content':'Дробь обозначает часть целого.'}]
-    llm.json.side_effect=[{'topic':'Обыкновенные дроби'},{'subject':'Математика','explanation':'Дробь — часть целого.', 'questions':[{'question':'Что значит половина?','criterion':'Одна из двух частей'},{'question':'Что значит четверть?','criterion':'Одна из четырех частей'}]}]
+    llm.json.return_value={'topic':'Обыкновенные дроби','subject':'Математика','explanation':'Дробь — часть целого.', 'questions':[{'question':'Что значит половина?','criterion':'Одна из двух частей'},{'question':'Что значит четверть?','criterion':'Одна из четырех частей'}]}
     result=await registry.execute(c,'prepare_diary_lesson',{'day':day,'subject':'Математика','count':2})
     text=render('prepare_diary_lesson',result)
     assert 'Синтетический учебник, стр. 4' in text and 'Материалы учебника не найдены' not in text
-    assert registry.tutor.rag.retrieve.await_args.args[-1]=='Математика Обыкновенные дроби'
+    assert registry.tutor.rag.retrieve.await_args.args[-1]=='Математика Повторить дроби'
+    assert llm.json.await_count == 1
 
 
 async def test_named_children_selection_and_rename(family):
@@ -352,8 +321,6 @@ async def test_parent_task_filter_and_ambiguity(family):
     await c.set_parent_alias(db.get(User,12).public_id,'Мама')
     rows=await c.parent_profiles()
     assert {x['label'] for x in rows}=={'Мама (1)','Мама (2)'}
-    choices,_=await flows.candidates(c,'set_parent_alias','parent_id',{},'Мама')
-    assert len(choices)==2 and all('Мама' in x['label'] for x in choices)
     await p.create_task('Помыть посуду',p.today.isoformat(),'23:59')
     other=Services(s,db.get(User,12),p.f)
     await other.create_task('Купить хлеб',p.today.isoformat(),'23:59')
@@ -362,3 +329,88 @@ async def test_parent_task_filter_and_ambiguity(family):
     assert tasks[0]['author'].startswith('Мама')
     with pytest.raises(DomainError): await c.tasks(parent_id=outsider.u.public_id)
     assert p.u.public_id not in render('get_tasks',tasks)
+
+
+async def test_batch_shopping_and_linked_message(family,monkeypatch):
+    from app.domain.models import ShoppingItem
+    db,s,p,c,outsider,registry,_,_=family
+    monkeypatch.setattr(Services,'lock_shopping',AsyncMock())  # PostgreSQL advisory lock is tested separately
+    await p.add_items(['Хлеб','Молоко','Яйца'])
+    await outsider.add_items(['Чужое'])
+    result=await registry.execute(p,'shopping_batch',{'action':'buy','scope':'all'})
+    assert result['affected_count']==3 and result['remaining_count']==3
+    result=await registry.execute(p,'shopping_batch',{'action':'unbuy','scope':'ids','item_ids':[(await p.shopping())[0]['id']]})
+    assert result['affected_count']==1
+    result=await registry.execute(p,'shopping_batch',{'action':'delete','scope':'purchased'})
+    assert result['affected_count']==2 and result['remaining_count']==1
+    foreign_id=(await outsider.shopping())[0]['id']
+    with pytest.raises(DomainError):
+        await registry.execute(p,'shopping_batch',{'action':'delete','scope':'ids','item_ids':[foreign_id]})
+    assert len(await outsider.shopping())==1
+    result=await registry.execute(p,'telegram_send_message',{'member_id':c.u.public_id,'message':'Купи батон после школы'})
+    assert result['status']=='queued' and result['message']=='Купи батон после школы'
+    row=db.get(Notification,result['notification_id'])
+    assert row.recipient_id==c.u.id and row.status=='pending'
+    assert (await valid_notification(s,row))[0]
+    assert (await p.family_message_status(row.id))['status']=='pending'
+    with pytest.raises(DomainError): await outsider.family_message_status(row.id)
+    with pytest.raises(DomainError): await p.send_family_message(outsider.u.public_id,'Чужой')
+    db.delete(db.get(ParentChildLink,(p.u.id,c.u.id))); db.flush()
+    assert not (await valid_notification(s,row))[0]
+
+
+async def test_history_is_private_and_context_keeps_member(family):
+    from app.domain.models import ChatMessage
+    from app.agent.history import recent
+    from app.agent.context import load_context
+    db,s,p,c,outsider,_,_,llm=family
+    c.u.name='Тимур'
+    db.add_all([ChatMessage(user_id=p.u.id,family_id=p.f.id,event_key='p1',role='user',content='Расписание Тимура'),
+                ChatMessage(user_id=c.u.id,family_id=c.f.id,event_key='c1',role='user',content='Личный вопрос'),
+                ChatMessage(user_id=outsider.u.id,family_id=outsider.f.id,event_key='x1',role='user',content='Другая семья')]); db.flush()
+    assert [r['content'] for r in await recent(p)]==['Расписание Тимура']
+    assert await recent(p,query='Личный')==[]
+    context=await load_context(p,llm.settings)
+    assert context['profile']['linked_members'][0]['label']=='Тимур'
+    assert 'Личный' not in str(context) and 'Другая семья' not in str(context)
+
+
+def test_route_and_tool_scopes():
+    assert 'get_school_plan' in READ_ONLY and 'create_task_after_school' not in READ_ONLY
+    assert TOOLS['create_task_after_school'].roles==('parent',)
+    assert TOOLS['prepare_diary_lesson'].roles==('child',)
+    assert parse_slot('offset_minutes','60',datetime.now().date())[0]==60
+
+
+async def test_no_lessons_requires_saved_clarification(family):
+    db,s,p,c,outsider,registry,flows,llm=family
+    day=str(p.today+timedelta(days=1)); args={'day':day,'description':'Убраться','offset_minutes':60,'clock':'11:00'}
+    # Even a clock invented by the controller cannot bypass the human clarification.
+    pending,validated=await flows.prepare(p,'create_task_after_school',args)
+    assert validated is None and 'нет времени окончания уроков' in pending['message']
+    assert not db.scalars(select(Task)).all()
+    result=await flows.intercept(p,'17:00','request-2')
+    assert result['final_status']=='completed' and '17:00' in result['message']
+    assert len(db.scalars(select(Task)).all())==1
+    assert db.scalar(select(Task)).local_time=='17:00'
+
+
+async def test_diary_lesson_choice_rag_and_parent_report(family):
+    db,s,p,c,outsider,registry,flows,llm=family
+    day=str(p.today+timedelta(days=1))
+    await p.save_homework(day,'Математика','Повторить дроби')
+    second=await p.save_homework(day,'Математика','Повторить проценты')
+    args={'day':day,'subject':'Математика','count':2,'homework_id':second['id']}
+    pending,validated=await flows.prepare(c,'prepare_diary_lesson',args)
+    assert validated is None and 'Повторить дроби' in pending['message'] and 'Повторить проценты' in pending['message']
+    assert not db.scalars(select(HomeworkSession)).all()
+    llm.json.return_value={'topic':'Проценты','subject':'Математика','explanation':'Проценты — сотые доли.', 'questions':[{'question':'Что такое процент?','criterion':'Сотая доля'},{'question':'Что такое 50%?','criterion':'Половина'}]}
+    result=await flows.intercept(c,'2','study-request')
+    assert result['final_status']=='completed' and 'Материалы учебника не найдены' in result['message']
+    session=db.scalar(select(HomeworkSession)); assert session.topic=='Проценты'
+    assert registry.tutor.rag.retrieve.await_args.args[-1]=='Математика Повторить проценты'
+    assert llm.json.await_count == 1
+    llm.json.side_effect=None; llm.json.return_value={'points':[2,2],'feedback':'Верно','recommendations':'Продолжай'}
+    await registry.tutor.ready(c,session.id); await registry.tutor.submit(c,session.id,1,'Сотая доля'); await registry.tutor.submit(c,session.id,2,'Половина'); await registry.tutor.evaluate(c,session.id)
+    assert {n.recipient_id for n in db.scalars(select(Notification)).all()}=={11,12}
+    with pytest.raises(DomainError): await registry.execute(outsider,'prepare_diary_lesson',args)
