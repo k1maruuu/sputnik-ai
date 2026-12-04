@@ -124,3 +124,39 @@ async def test_resume_after_recreating_controller_and_concurrent_confirmation():
         assert sorted(x['final_status'] for x in results)==['completed','failed']
         async with sessions() as s: assert not (await s.get(Task,tid)).active
     finally: await engine.dispose()
+
+
+async def test_mcp_draft_recovery_and_stale_host_postgres():
+    from app.agent import drafts
+    from app.agent.mcp import ToolServer, MCPClient
+    from app.domain.models import ShoppingItem, AgentOperation
+    engine=create_async_engine(os.environ['TEST_DATABASE_URL']); sessions=async_sessionmaker(engine,expire_on_commit=False)
+    settings=Settings(_env_file=None); journal=Journal(sessions); registry=Registry(None,None,settings)
+    try:
+        pid,_,_,_=await seed(sessions)
+        async with sessions() as s:
+            actor=await s.get(User,pid)
+        async def host(text):
+            rid=stable_id(actor.id,actor.family_id,secrets.token_hex(12)); await journal.start(rid,actor)
+            result=ToolServer(sessions,registry,journal,settings,actor,actor.family_id,rid)
+            result.goal=result.user_text=text
+            return result
+        first=await host('Добавь хлеб и молоко')
+        async with MCPClient(first) as client:
+            assert (await client.call('add_to_shopping_list',{'title':'Хлеб'}))['status']=='success'
+        ident=first.draft_id
+        old,new=await host('Продолжи'),await host('Продолжи покупки')
+        async with MCPClient(old) as client:
+            result=await client.call('resume_request',{'draft_id':ident})
+            assert result['status']=='success' and result['data']['already_committed'][0]['result']['title']=='Хлеб'
+        async with MCPClient(new) as client:
+            assert (await client.call('resume_request',{'draft_id':ident}))['status']=='success'
+            assert (await old.execute('add_to_shopping_list',{'title':'Молоко'}))['status']=='conflict'
+            assert (await client.call('add_to_shopping_list',{'title':'Хлеб'}))['status']=='success'
+            assert (await client.call('add_to_shopping_list',{'title':'Молоко'}))['status']=='success'
+        await drafts.finish(new,'completed')
+        async with sessions() as s:
+            assert sorted(await s.scalars(select(ShoppingItem.title).where(ShoppingItem.family_id==actor.family_id)))==['Молоко','Хлеб']
+            assert await s.scalar(select(func.count(AgentOperation.id)).where(AgentOperation.request_id.in_([first.rid,old.rid,new.rid])))==2
+            assert (await s.get(DialogFlow,ident)).status==COMPLETED
+    finally: await engine.dispose()

@@ -48,6 +48,7 @@ async def test_family_text_voice_delivery_and_restart(monkeypatch):
     llm = SimpleNamespace(
         settings=settings,
         budget_mode=AsyncMock(return_value="normal"),
+        cached_budget_mode=lambda: "normal",
         json=AsyncMock(return_value={"allow": True, "answer": "Проверено"}),
         chat=AsyncMock(),
         transcribe=AsyncMock(return_value="Я собрал портфель"),

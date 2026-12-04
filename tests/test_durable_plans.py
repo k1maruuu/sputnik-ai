@@ -7,32 +7,9 @@ from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 import pytest
 from pydantic import ValidationError
-from app.agent.plans import Plans, valid_steps, recovery_status, dependency_context, step_id, OPEN, DONE, CANCELLED, context_data
-from app.agent.router import Route, PlanStep
+from app.agent.plans import Plans, recovery_status, dependency_context, step_id, OPEN, DONE, CANCELLED, context_data
 from app.domain.models import DialogFlow, AgentRequest, now
 from app.config import Settings
-
-
-def route(steps):
-    return Route(groups=['family'],complexity='complex',needs_tools=True,
-                 goals=list(dict.fromkeys(g for s in steps for g in s['goals'])),steps=steps)
-
-
-def test_verbatim_partition_and_order():
-    steps=[PlanStep(request='Добавь молоко',goals=['add_to_shopping_list']),
-           PlanStep(request='отметь его купленным',goals=['change_shopping_item'],depends_on=[1])]
-    assert valid_steps('Добавь молоко, потом отметь его купленным',steps)
-    assert not valid_steps('Добавь молоко, если надо, потом отметь его купленным',steps)
-    assert not valid_steps('Не добавляй молоко, потом отметь его купленным',steps)
-    assert not valid_steps('Добавь молоко, потом не отметь его купленным',steps)
-    assert not valid_steps('Добавь молоко, потом отметь его купленным',steps[::-1])
-
-
-@pytest.mark.parametrize('bad',[1,2,3])
-def test_dependency_must_point_to_earlier_step(bad):
-    with pytest.raises(ValidationError):
-        route([{'request':'добавь молоко','goals':['add_to_shopping_list'],'depends_on':[bad]},
-               {'request':'купи его','goals':['change_shopping_item']}])
 
 
 def test_dependency_context_is_verified_and_bounded():

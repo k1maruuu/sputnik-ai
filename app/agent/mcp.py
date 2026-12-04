@@ -8,6 +8,7 @@ from datetime import timedelta
 from pydantic import ValidationError
 from app.agent.tools import TOOLS, available_tools, READ_ONLY, PARALLEL_READS
 from app.agent.schemas import result_contract
+from app.agent import drafts
 from app.agent.operations import stable_id
 from app.agent.state import Flows, destructive, end, CONFIRMATION_REQUIRED, COMPLETED, CANCELLED
 from app.domain.models import User, Family, DialogFlow, now
@@ -17,7 +18,7 @@ from app.security import redact_data, model_secrets
 @lru_cache(maxsize=2)
 def _definitions(role):
     return tuple({'name': t.name, 'description': t.description, 'inputSchema': t.definition()['function']['parameters']}
-                 for t in available_tools(role))
+                 for t in available_tools(role, dialogue=True))
 
 
 def definitions(role):
@@ -57,6 +58,9 @@ class ToolServer:
         self.allowed_goals = None
         self.plan_dependencies = []
         self.user_text = ""
+        self.draft_id = None
+        self.mutation_started = False
+        self.business_completed = False
 
     async def service(self, s):
         actor = await s.get(User, self.user.id)
@@ -75,13 +79,16 @@ class ToolServer:
 
     async def execute(self, name, arguments):
         try:
+            if name in drafts.CONTROL_TOOLS:
+                return await self.dialogue(name, arguments)
+            progress_id = None
             async with self.sessions.begin() as s:
                 svc = await self.service(s)
                 require(name in allowed_names(svc.u.role), 'Инструмент недоступен.', 'forbidden')
                 require(self.allowed_goals is None or name in READ_ONLY or name in self.allowed_goals, 'Действие вне сохраненного шага.', 'forbidden')
                 args = TOOLS[name].schema.model_validate(arguments).model_dump(mode='json')
                 if name == 'study_answer':
-                    require(args['answer'].strip() in getattr(self, 'user_text', '').strip() and bool(args['answer'].strip()),
+                    require(args['answer'].strip() == self.user_text.strip() and bool(args['answer'].strip()),
                             'Используйте фактический ответ ученика из текущего сообщения.', 'validation_error')
                 if name in READ_ONLY:
                     result = await self.registry.execute(svc, name, args)
@@ -89,36 +96,85 @@ class ToolServer:
                     # Reject replays before offering a second confirmation or doing a write.
                     from app.domain.models import AgentOperation
                     from app.agent.operations import operation_id
+                    if self.draft_id:
+                        await self.flows.lock_user(svc)
+                        await drafts.current_row(self, svc)
+                    if self.prior_request_ids:
+                        await drafts.journal_requests(svc, self.prior_request_ids)
                     prior = await s.get(AgentOperation, operation_id(self.rid, name, args))
                     for prior_id in self.prior_request_ids:
                         if prior: break
                         prior = await s.get(AgentOperation, operation_id(prior_id, name, args))
                     if prior:
-                        return tool_outcome(prior.result)
+                        outcome = tool_outcome(prior.result)
+                        if outcome['status'] in ('success', 'queued'):
+                            self.business_completed = True
+                        return outcome
                     duplicate = name in ('add_to_shopping_list', 'add_shopping_items') and bool(
                         await svc.shopping_duplicates(args.get('titles') or [args['title']]))
                     if duplicate or destructive(name, args) or name == 'shopping_batch' and args['action'] == 'delete':
                         digest, message = await self.snapshot(svc, name, args)
-                        row = await self.flows.create(svc, CONFIRMATION_REQUIRED,
-                            {'mcp': True, 'tool': name, 'args': args, 'snapshot': digest, 'message': message,
-                             'goal': self.goal, 'allowed_goals': sorted(self.allowed_goals) if self.allowed_goals is not None else None, 'request_ids': list(dict.fromkeys([*self.prior_request_ids, self.rid]))},
+                        confirmation = {'mcp': True, 'tool': name, 'args': args, 'snapshot': digest, 'message': message,
+                             'goal': self.goal, 'allowed_goals': sorted(self.allowed_goals) if self.allowed_goals is not None else None,
+                             'request_ids': list(dict.fromkeys([*self.prior_request_ids, self.rid]))}
+                        if self.draft_id:
+                            draft = await drafts.current_row(self, svc)
+                            confirmation.update(goal=draft.payload['source'], draft_turns=draft.payload['turns'])
+                            end(draft, COMPLETED)
+                            await s.flush()
+                        row = await self.flows.create(svc, CONFIRMATION_REQUIRED, confirmation,
                             timedelta(minutes=self.settings.destructive_confirmation_minutes))
                         if self.allowed_goals is not None:
                             await self.journal.mutate(s, self.rid, 'dialog_action', {'confirmation': row.id},
                                 lambda: _flow_receipt(row.id))
                         return {'status': 'confirmation_required', 'data': {'id': row.id, 'revision': row.revision},
                                 'message': confirmation_text(row)}
+                    self.mutation_started = True
                     result = await self.journal.mutate(s, self.rid, name, args,
                         lambda: self.registry.execute(svc, name, args))
+                    if self.allowed_goals is None and not self.draft_id and name != 'cancel_pending_action':
+                        progress = await drafts.save(self, svc, drafts.RECOVERY_QUESTION, self.goal or self.user_text, active=False)
+                        progress_id = progress.id
                 if isinstance(result, dict) and result.get('pending_approval'):
                     await self.flows.waiting_parent(svc, name, args, result)
-            return tool_outcome(result)
+            if progress_id:
+                self.draft_id = progress_id
+            outcome = tool_outcome(result)
+            if outcome['status'] in ('success', 'queued') and (name not in READ_ONLY or self.draft_id and name not in ('get_current_context', 'telegram_get_history')):
+                self.business_completed = True
+            return outcome
         except ValidationError:
             return {'status': 'validation_error', 'message': 'Некорректные параметры. Проверьте схему инструмента.'}
         except DomainError as exc:
             return {'status': exc.code, 'message': str(exc)}
         except Exception:
             return {'status': 'error', 'message': 'Операция не подтверждена: техническая ошибка.'}
+
+    async def dialogue(self, name, arguments):
+        require(self.allowed_goals is None, 'Управление новой просьбой недоступно внутри старого плана.', 'forbidden')
+        args = TOOLS[name].schema.model_validate(arguments).model_dump()
+        async with self.sessions.begin() as s:
+            svc = await self.service(s)
+            require(name in allowed_names(svc.u.role), 'Инструмент недоступен.', 'forbidden')
+            if name == 'defer_request':
+                row = await drafts.save(self, svc, args['question'], args['remaining'], active=True)
+                ident, question = row.id, row.payload['question']
+            elif name == 'resume_request':
+                row, ids, data = await drafts.resume(self, svc, args['draft_id'])
+                ident = row.id
+            else:
+                await self.flows.lock_user(svc)
+                row = await drafts.owned_row(svc, args['draft_id'])
+                end(row, CANCELLED)
+        if name == 'defer_request':
+            self.draft_id = ident
+            return {'status': 'clarification_required', 'message': question}
+        if name == 'resume_request':
+            self.draft_id = ident
+            self.prior_request_ids = ids
+            self.goal = data['source']
+            return {'status': 'success', 'data': data}
+        return {'status': 'success', 'data': {'message': 'Незавершённая просьба отменена. Выполненные действия не отменены.'}}
 
     async def confirm(self, ident, revision, accepted):
         """Only authenticated Telegram callback/reply can authorize a saved snapshot."""
@@ -132,6 +188,8 @@ class ToolServer:
                 end(row, CANCELLED)
                 return 'Действие отменено.', None, None
             name, args = row.payload['tool'], row.payload['args']
+            original = list(dict.fromkeys(row.payload.get('request_ids', [])))
+            requests = await drafts.journal_requests(svc, original) if original else []
             goals = row.payload.get('allowed_goals')
             self.allowed_goals = set(goals) if goals is not None else None
             require(self.allowed_goals is None or name in self.allowed_goals, 'Действие вне сохраненного шага.', 'forbidden')
@@ -147,13 +205,29 @@ class ToolServer:
             result = await self.journal.mutate(s, self.rid, name, args, perform)
             if isinstance(result, dict) and result.get('pending_approval'):
                 await self.flows.waiting_parent(svc, name, args, result)
-            goal, original = row.payload.get('goal'), row.payload.get('request_ids', [])
+            goal = row.payload.get('goal')
+            if row.payload.get('draft_turns') and goal:
+                goal += '\nПоследующие уточнения пользователя: ' + '\n'.join(
+                    f"{turn['at']}: {turn['text']}" for turn in row.payload['draft_turns'])
             if self.allowed_goals is not None:
                 from app.agent.plans import context_data
                 row.payload = {**row.payload, 'plan_context': context_data([(name,result)], self.allowed_goals, self.settings)}
                 goal = None  # Resume the saved plan explicitly, not via a second copy of this step.
             end(row, COMPLETED)
-        from app.agent.orchestrator import render
+            progress_id = None
+            if goal and original and self.allowed_goals is None:
+                self.prior_request_ids = original
+                self.goal = goal
+                started = min(r.created_at for r in requests).isoformat()
+                source = row.payload.get('goal') or goal
+                previous = {'source': source, 'started_at': started, 'turns': row.payload.get('draft_turns') or [{'text': source, 'at': started}],
+                            'request_ids': original, 'last_turn_request': self.rid}
+                progress = await drafts.save(self, svc, drafts.RECOVERY_QUESTION, goal, active=False, previous=previous)
+                progress_id = progress.id
+        if progress_id:
+            self.draft_id = progress_id
+            self.business_completed = True
+        from app.agent.receipts import render
         return render(name, result), goal, original
 
 @lru_cache(maxsize=1)

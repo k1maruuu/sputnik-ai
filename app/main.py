@@ -9,6 +9,7 @@ import uvicorn
 from app.config import Settings
 from app.db import create_db
 from app.integrations.llm import LLM
+from app.integrations.weather import weather_client
 from app.integrations.rag import Rag
 from app.integrations.diary import PostgresDiaryProvider
 from app.domain.tutor import Tutor
@@ -34,11 +35,15 @@ async def main():
     if settings.demo_mode and (len(settings.demo_access_code.get_secret_value()) < 12 or settings.demo_access_code.get_secret_value() == 'change-this-demo-code'):
         raise SystemExit('Set a unique DEMO_ACCESS_CODE of at least 12 characters or disable DEMO_MODE')
     engine, sessions = create_db(settings)
-    redis = Redis.from_url(settings.redis_url, decode_responses=True)
+    lock_engine, lock_sessions = create_db(settings, lock_only=True)
+    redis = Redis.from_url(settings.redis_url, decode_responses=True,
+                           max_connections=settings.redis_max_connections,
+                           socket_connect_timeout=settings.redis_socket_timeout,
+                           socket_timeout=settings.redis_socket_timeout)
     llm = LLM(settings)
     rag = Rag(llm)
     registry = Registry(PostgresDiaryProvider, Tutor(llm, rag), settings)
-    agent = Agent(llm, registry, sessions)
+    agent = Agent(llm, registry, sessions, lock_sessions=lock_sessions)
     bot = Bot(settings.bot_token.get_secret_value())
     bot.session.middleware(outgoing_history(sessions, settings))
     dp = Dispatcher()
@@ -93,6 +98,7 @@ async def main():
         except NotImplementedError:
             pass  # Docker uses Linux; Ctrl-C cancels asyncio.run on Windows.
     try:
+        await weather_client.start()
         await asyncio.wait_for(bot.delete_webhook(drop_pending_updates=False), 15)
         try:
             await asyncio.wait_for(bot.delete_my_commands(),5)
@@ -142,7 +148,7 @@ async def main():
                 api_task.cancel()
                 await asyncio.gather(api_task, return_exceptions=True)
         try:
-            results = await asyncio.wait_for(asyncio.gather(bot.session.close(), llm.client.aclose(), redis.aclose(), engine.dispose(), return_exceptions=True), 5)
+            results = await asyncio.wait_for(asyncio.gather(bot.session.close(), llm.client.aclose(), weather_client.close(), redis.aclose(), engine.dispose(), lock_engine.dispose(), return_exceptions=True), 5)
             if any(isinstance(result, BaseException) for result in results):
                 obs.event('service.failed', component='shutdown')
         except TimeoutError:

@@ -8,9 +8,8 @@ from pydantic import ValidationError
 from app.agent.clarification import parse_slot,missing_slot
 from app.agent.schemas import result_contract
 from app.agent.tools import TOOLS, HUMAN_ONLY, READ_ONLY, Registry
-from app.agent.router import SCENARIOS
 from app.agent.state import Flows,CLARIFICATION_REQUIRED,CONFIRMATION_REQUIRED,COMPLETED,FAILED,CANCELLED,EXPIRED,destructive,prompt
-from app.agent.prompts import agent_prompt
+from app.agent.prompts import SYSTEM_PROMPT
 from app.domain.models import now
 from app.domain.services import Services,DomainError
 from app.domain import workflows
@@ -27,14 +26,18 @@ def test_tool_registry_covers_handlers_schemas_and_roles():
                 for role in ('parent','child')}
     for role, names in declared.items():
         assert names == {name for name, tool in TOOLS.items()
-                         if role in tool.roles and tool.group != 'control' and name not in HUMAN_ONLY}
+                         if role in tool.roles and tool.group not in ('control','dialogue') and name not in HUMAN_ONLY}
     assert READ_ONLY <= TOOLS.keys()
-    for group, name in SCENARIOS.values():
+    for group, name in (('family','get_school_plan'),('family','create_task_after_school'),('tutor','prepare_diary_lesson'),('calendar','set_morning_summary')):
         assert TOOLS[name].group == group and any(name in names for names in declared.values())
 
     for name, tool in TOOLS.items():
         if tool.group == 'control':
             assert name == 'request_clarification'
+            continue
+        if tool.group == 'dialogue':
+            from app.agent.mcp import allowed_names
+            assert all(name in allowed_names(role) for role in tool.roles)
             continue
         fields = set(tool.schema.model_fields)
         if tool.method == 'weather':
@@ -114,10 +117,8 @@ def test_contract_and_prompt_roles():
     assert result_contract({'error':'Неверно','error_status':'clarification_required'}).status=='validation_error'
     assert result_contract({'status':'stale'}).status=='conflict'
     assert result_contract([]).status=='success'
-    assert 'не создаёт' not in agent_prompt('parent',['family'],'')  # role sections are independent
-    assert 'не получает родительские отчеты' in agent_prompt('child',['family'],'')
-    assert 'контрольные вопросы' not in agent_prompt('parent',['calendar'],'')
-    assert 'без готового решения' in agent_prompt('child',['tutor'],'')
+    assert 'школьник не создаёт поручения' in SYSTEM_PROMPT
+    assert 'не подменяй работу школьника' in SYSTEM_PROMPT
 
 
 def fake_row(**kw):

@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from app.agent.tools import available_tools, TOOLS
 from app.agent.state import destructive
-from app.agent.router import goal_scope
 from app.agent.clarification import missing_slot
 from app.domain import services
 from app.domain.services import Services, DomainError
@@ -18,7 +17,6 @@ def test_transfer_is_parent_only_and_requires_confirmation():
         assert tool in {x.name for x in available_tools('parent')}
         assert destructive(tool,{field:1,'child_id':'public'})
         assert missing_slot(tool,{field:1})=='child_id'
-        assert 'get_children' in goal_scope([tool])
 
 
 def fixture(recurrence='once',status='active',attempt=0):

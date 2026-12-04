@@ -1,5 +1,4 @@
 from app.agent.clarification import parse_slot
-from app.agent.router import Route
 """Composite scenarios with real SQLAlchemy queries, synthetic data and mocked APIs."""
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -13,7 +12,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 from pydantic import ValidationError
 
-from app.agent.orchestrator import render
+from app.agent.receipts import render
 from app.agent.state import Flows
 from app.agent.tools import Registry, TOOLS, READ_ONLY
 from app.config import Settings
@@ -62,7 +61,7 @@ def family():
                 if isinstance(value,datetime) and value.tzinfo is None:
                     set_committed_value(obj,field,value.replace(tzinfo=timezone.utc))
         s=AsyncFacade(db)
-        settings=Settings(_env_file=None,large_model_enabled=False)
+        settings=Settings(_env_file=None)
         llm=SimpleNamespace(settings=settings,budget_mode=AsyncMock(return_value='normal'),json=AsyncMock())
         tutor=Tutor(llm,SimpleNamespace(retrieve=AsyncMock(return_value=[])))
         registry=Registry(PostgresDiaryProvider,tutor,settings)
@@ -106,6 +105,11 @@ async def test_preparation_joins_sources_and_filters_tasks(family,monkeypatch):
     assert partial['unavailable']==['Погода'] and partial['children'][0]['homework']
     assert 'План неполный' in render('get_school_plan',partial)
     llm.json.assert_not_awaited()
+    monkeypatch.setattr('app.domain.workflows.weather',AsyncMock(return_value=None))
+    partial=await school_plan(c,day)
+    assert partial['unavailable']==['Погода'] and partial['weather'] is None
+    assert partial['children'][0]['homework']
+    assert 'План неполный' in render('get_school_plan',partial)
 
 
 async def test_after_school_uses_end_time_and_enqueues(family):
@@ -188,7 +192,7 @@ async def test_unknown_topic_does_not_create_learning_session(family):
     with pytest.raises(DomainError,match='Тема в дневнике не указана'):
         await registry.execute(c,'prepare_diary_lesson',{'day':day,'subject':'Математика'})
     assert not db.scalars(select(HomeworkSession)).all()
-    registry.tutor.rag.retrieve.assert_not_awaited()
+    assert llm.json.await_count == 1
 
 
 async def test_scheduler_queues_and_deduplicates_daily_summary(family,monkeypatch):
@@ -213,11 +217,12 @@ async def test_diary_lesson_preserves_rag_source(family):
     day=str(p.today+timedelta(days=1))
     await p.save_homework(day,'Математика','Повторить дроби')
     registry.tutor.rag.retrieve.return_value=[{'title':'Синтетический учебник','page':4,'content':'Дробь обозначает часть целого.'}]
-    llm.json.side_effect=[{'topic':'Обыкновенные дроби'},{'subject':'Математика','explanation':'Дробь — часть целого.', 'questions':[{'question':'Что значит половина?','criterion':'Одна из двух частей'},{'question':'Что значит четверть?','criterion':'Одна из четырех частей'}]}]
+    llm.json.return_value={'topic':'Обыкновенные дроби','subject':'Математика','explanation':'Дробь — часть целого.', 'questions':[{'question':'Что значит половина?','criterion':'Одна из двух частей'},{'question':'Что значит четверть?','criterion':'Одна из четырех частей'}]}
     result=await registry.execute(c,'prepare_diary_lesson',{'day':day,'subject':'Математика','count':2})
     text=render('prepare_diary_lesson',result)
     assert 'Синтетический учебник, стр. 4' in text and 'Материалы учебника не найдены' not in text
-    assert registry.tutor.rag.retrieve.await_args.args[-1]=='Математика Обыкновенные дроби'
+    assert registry.tutor.rag.retrieve.await_args.args[-1]=='Математика Повторить дроби'
+    assert llm.json.await_count == 1
 
 
 async def test_named_children_selection_and_rename(family):
@@ -371,9 +376,6 @@ async def test_history_is_private_and_context_keeps_member(family):
 
 
 def test_route_and_tool_scopes():
-    assert Route(groups=['family'],complexity='complex',needs_tools=True,scenario='school_plan').workflow=='independent_reads'
-    assert Route(groups=['family'],complexity='complex',needs_tools=True,workflow='independent_reads',scenario='after_school').workflow=='dependent'
-    with pytest.raises(ValidationError): Route(groups=['calendar'],complexity='complex',needs_tools=True,scenario='after_school')
     assert 'get_school_plan' in READ_ONLY and 'create_task_after_school' not in READ_ONLY
     assert TOOLS['create_task_after_school'].roles==('parent',)
     assert TOOLS['prepare_diary_lesson'].roles==('child',)
@@ -402,11 +404,12 @@ async def test_diary_lesson_choice_rag_and_parent_report(family):
     pending,validated=await flows.prepare(c,'prepare_diary_lesson',args)
     assert validated is None and 'Повторить дроби' in pending['message'] and 'Повторить проценты' in pending['message']
     assert not db.scalars(select(HomeworkSession)).all()
-    llm.json.side_effect=[{'topic':'Проценты'},{'subject':'Математика','explanation':'Проценты — сотые доли.', 'questions':[{'question':'Что такое процент?','criterion':'Сотая доля'},{'question':'Что такое 50%?','criterion':'Половина'}]}]
+    llm.json.return_value={'topic':'Проценты','subject':'Математика','explanation':'Проценты — сотые доли.', 'questions':[{'question':'Что такое процент?','criterion':'Сотая доля'},{'question':'Что такое 50%?','criterion':'Половина'}]}
     result=await flows.intercept(c,'2','study-request')
     assert result['final_status']=='completed' and 'Материалы учебника не найдены' in result['message']
     session=db.scalar(select(HomeworkSession)); assert session.topic=='Проценты'
-    assert registry.tutor.rag.retrieve.await_args.args[-1]=='Математика Проценты'
+    assert registry.tutor.rag.retrieve.await_args.args[-1]=='Математика Повторить проценты'
+    assert llm.json.await_count == 1
     llm.json.side_effect=None; llm.json.return_value={'points':[2,2],'feedback':'Верно','recommendations':'Продолжай'}
     await registry.tutor.ready(c,session.id); await registry.tutor.submit(c,session.id,1,'Сотая доля'); await registry.tutor.submit(c,session.id,2,'Половина'); await registry.tutor.evaluate(c,session.id)
     assert {n.recipient_id for n in db.scalars(select(Notification)).all()}=={11,12}

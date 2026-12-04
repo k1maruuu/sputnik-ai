@@ -16,7 +16,7 @@ async def fresh_quota(llm, min_tokens, min_requests):
 
 
 async def run(audio=False, min_tokens=10000):
-    settings = Settings(llm_retries=0, large_model_enabled=False, agent_max_llm_requests=10)
+    settings = Settings(llm_retries=0, agent_max_llm_requests=10)
     if not settings.team_key.get_secret_value():
         print("BLOCKED: TEAM_KEY missing")
         return 2

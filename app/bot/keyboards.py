@@ -23,7 +23,7 @@ def resume_keyboard(rows):
     buttons=[]
     for row in rows:
         payload=row.payload; args=payload.get('args',{})
-        label=args.get('title') or args.get('description') or args.get('topic') or payload.get('message') or {
+        label=args.get('title') or args.get('description') or args.get('topic') or payload.get('source') or payload.get('message') or {
             'get_tasks':'Поручения','get_reports':'Отчеты','mark_task_done':'Отметить поручение',
             'create_task':'Создать поручение','create_calendar_event':'Создать событие','set_reminder':'Напоминание',
             'change_calendar_event':'Изменить событие','change_shopping_item':'Покупка',

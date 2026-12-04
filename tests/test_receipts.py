@@ -1,4 +1,4 @@
-from app.agent.orchestrator import receipt_answer, render
+from app.agent.receipts import receipt_answer, render
 
 def test_pending_approval_and_errors_are_not_success_claims():
     text=receipt_answer([('change_calendar_event',{'pending_approval':42}),('create_task',{'error':'Нет доступа'})])

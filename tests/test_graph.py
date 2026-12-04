@@ -24,7 +24,7 @@ def runtime(monkeypatch):
     user=SimpleNamespace(id=1,role='parent',family_id=2)
     svc=SimpleNamespace(u=user,cancel_pending_action=AsyncMock())
     sessions=MagicMock()
-    llm=SimpleNamespace(settings=settings,chat=AsyncMock(),json=AsyncMock(side_effect=AssertionError('The main loop must not use a verifier')))
+    llm=SimpleNamespace(settings=settings,cached_budget_mode=MagicMock(return_value='normal'),chat=AsyncMock(),json=AsyncMock(side_effect=AssertionError('The main loop must not use a verifier')))
     agent=Agent(llm,None,sessions)
     agent.journal=SimpleNamespace(receipts=AsyncMock(return_value=[]))
     server=ToolServer(sessions,None,agent.journal,settings,user,2,'rid')
@@ -91,14 +91,18 @@ async def test_bulk_delete_stops_for_confirmation(runtime):
     assert l.chat.await_count==1 and s.execute.await_count==1
 
 
-async def test_pending_question_does_not_capture_new_topic(runtime):
+async def test_pending_question_does_not_capture_new_topic(runtime,monkeypatch):
     a,s,l,context=runtime
     context['pending_confirmations']=[{'goal':'Удалить покупки'}]
+    invalidate=AsyncMock(return_value=[{'id':'draft','source':'Удалить покупки'}])
+    monkeypatch.setattr('app.agent.graph.drafts.invalidate_pending',invalidate)
     l.chat.return_value=Message(content='Я Спутник')
     answer,status=await a._loop(s,'Кто ты?',None)
     assert answer=='Я Спутник' and l.chat.await_count==1
     l.json.assert_not_awaited()
-    (await s.service(None)).cancel_pending_action.assert_awaited_once()
+    invalidate.assert_awaited_once()
+    (await s.service(None)).cancel_pending_action.assert_not_awaited()
+    assert 'saved_requests' in l.chat.await_args.args[0][1]['content']
     s.execute.assert_not_awaited()
 
 
@@ -167,11 +171,11 @@ async def test_partial_batch_keeps_receipt_and_reports_all_errors(runtime):
     calls=[call('add_to_shopping_list',{'title':title},str(i)).tool_calls[0] for i,title in enumerate(['Хлеб','Молоко','Яйца'])]
     l.chat.side_effect=[Message(tool_calls=calls),Message(content='Всё добавлено!')]
     s.execute.side_effect=[{'status':'success','data':{'title':'Хлеб'}},
-                           {'status':'error','message':'Молоко: ошибка.'},
-                           {'status':'forbidden','message':'Яйца: нет доступа.'}]
+                           {'status':'error','message':'Молоко: ошибка.'}]
     answer,status=await a._loop(s,'Добавь хлеб, молоко и яйца',None)
-    assert status=='partial' and all(part in answer for part in ('Хлеб','Молоко: ошибка','Яйца: нет доступа'))
+    assert status=='partial' and all(part in answer for part in ('Хлеб','Молоко: ошибка','Следующее действие не выполнено'))
     assert 'Всё добавлено' not in answer and l.chat.await_count==2
+    assert s.execute.await_count==2
     l.json.assert_not_awaited()
 
 
@@ -420,7 +424,7 @@ async def test_mcp_session_is_lazy_reused_and_closed(runtime,monkeypatch):
 async def test_notification_tools_use_role_checks_and_queued_receipt():
     from app.agent.tools import Registry
     from app.agent.mcp import tool_outcome
-    from app.agent.orchestrator import render
+    from app.agent.receipts import render
     registry = Registry(None,None)
     svc = SimpleNamespace(u=SimpleNamespace(role='parent'),latest_task_reminder=AsyncMock(return_value='Напоминание ожидает отправки.'),
                           retry_notification=AsyncMock(return_value='Уведомление поставлено в очередь.'))
@@ -454,3 +458,132 @@ async def test_parallel_server_calls_use_separate_transactions(runtime):
     results=await asyncio.gather(ToolServer.execute(server,'get_shopping_list',{}),ToolServer.execute(server,'get_weather',{}))
     assert all(r['status']=='success' for r in results)
     assert len(opened)==2 and opened[0] is not opened[1] and peak==2 and not active
+
+
+async def test_defer_request_is_terminal_for_current_batch(runtime):
+    a,s,l,_=runtime
+    l.chat.return_value=Message(tool_calls=[
+        call('defer_request',{'question':'Во сколько?', 'remaining':'Напоминание'},'clarify').tool_calls[0],
+        call('set_reminder',{'title':'Хлеб','when':'2026-12-05T18:00'},'write').tool_calls[0]])
+    s.execute.return_value={'status':'clarification_required','message':'Во сколько?'}
+    answer,status=await a._loop(s,'Напомни купить хлеб завтра',None)
+    assert status=='waiting' and answer=='Во сколько?'
+    s.execute.assert_awaited_once_with('defer_request',{'question':'Во сколько?', 'remaining':'Напоминание'})
+    assert l.chat.await_count==1
+    l.json.assert_not_awaited()
+
+
+async def test_resume_barrier_rejects_uninformed_write_then_allows_next_round(runtime):
+    a,s,l,context=runtime
+    ident='a'*32
+    context['saved_requests']=[{'id':ident,'source':'Добавь хлеб и молоко'}]
+    resume=call('resume_request',{'draft_id':ident},'resume')
+    write=call('add_to_shopping_list',{'title':'Молоко'},'write')
+    l.chat.side_effect=[Message(tool_calls=[resume.tool_calls[0],write.tool_calls[0]]),resume,write,Message(content='Готово')]
+    s.execute.side_effect=[{'status':'success','data':{'source':'Добавь хлеб и молоко','already_committed':[{'tool':'add_to_shopping_list','result':{'title':'Хлеб'}}]}},
+                           {'status':'success','data':{'title':'Молоко'}}]
+    answer,status=await a._loop(s,'Продолжи покупки',None)
+    assert status=='completed' and 'Молоко' in answer and 'Хлеб' not in answer
+    assert [c.args[0] for c in s.execute.await_args_list]==['resume_request','add_to_shopping_list']
+    assert l.chat.await_count==4
+    assert 'already_committed' in l.chat.await_args_list[2].args[0][-1]['content']
+    l.json.assert_not_awaited()
+
+
+async def test_resume_batch_without_retry_is_not_reported_as_success(runtime):
+    a,s,l,_=runtime
+    l.chat.side_effect=[Message(tool_calls=[call('resume_request',{'draft_id':'a'*32},'resume').tool_calls[0],
+                                         call('add_to_shopping_list',{'title':'Молоко'},'write').tool_calls[0]]),
+                        Message(content='Всё сделано')]
+    answer,status=await a._loop(s,'Продолжи покупки',None)
+    assert status=='partial' and 'не подтверждено' in answer and 'Всё сделано' not in answer
+    s.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize('mode,limit', [('normal', 6000), ('economy', 4000), ('critical', 2000), ('unknown', 4000)])
+async def test_context_budget_uses_cached_quota(runtime, monkeypatch, mode, limit):
+    a, s, l, context = runtime
+    load = AsyncMock(return_value=context)
+    monkeypatch.setattr('app.agent.graph.load_context', load)
+    l.cached_budget_mode.return_value = mode
+    l.chat.return_value = Message(content='Привет!')
+    assert await a._loop(s, 'Привет', None) == ('Привет!', 'completed')
+    assert load.await_args.kwargs['history_chars'] == limit
+    l.cached_budget_mode.assert_called_once()
+    assert l.chat.await_count == 1
+    l.json.assert_not_awaited()
+
+
+async def test_old_confirmation_invalidated_before_model_error(runtime, monkeypatch):
+    a, s, l, context = runtime
+    context['pending_confirmations'] = [{'goal': 'Удалить покупки'}]
+    invalidate = AsyncMock(return_value=[])
+    monkeypatch.setattr('app.agent.graph.drafts.invalidate_pending', invalidate)
+
+    async def fail(*args, **kwargs):
+        invalidate.assert_awaited_once()
+        raise LLMError('API недоступен')
+
+    l.chat.side_effect = fail
+    answer, status = await a._loop(s, 'Нет, оставь покупки', None)
+    assert status == 'partial' and 'API недоступен' in answer
+    s.execute.assert_not_awaited()
+
+
+async def test_agent_replay_uses_separate_request_lock_pool():
+    user = SimpleNamespace(id=1, family_id=2, role='parent')
+    family = SimpleNamespace(id=2)
+    locked_session = object()
+    business = MagicMock()
+
+    @asynccontextmanager
+    async def begin():
+        yield locked_session
+
+    agent = Agent(SimpleNamespace(settings=Settings(_env_file=None)), None, business,
+                  lock_sessions=SimpleNamespace(begin=begin))
+    agent.journal = SimpleNamespace(lock=AsyncMock(return_value=True),
+                                    start=AsyncMock(return_value=(SimpleNamespace(answer='Сохраненный ответ'), False)))
+    assert await agent.run(user, family, 'Привет', request_id='synthetic-replay') == 'Сохраненный ответ'
+    assert agent.journal.lock.await_args.args[0] is locked_session
+    business.begin.assert_not_called()
+
+
+async def test_failed_read_blocks_mutation_but_preserves_independent_read(runtime):
+    a,s,l,_=runtime
+    names=['get_weather','get_homework','add_to_shopping_list','get_shopping_list']
+    l.chat.side_effect=[Message(tool_calls=[call(n,{},str(i)).tool_calls[0] for i,n in enumerate(names)]),Message(content='Готово')]
+    async def perform(name,args):
+        if name=='get_weather': return {'status':'partial','data':{'city':'Якутск','date':'2030-01-01','clothes':'Прогноз неполный.','unavailable':['forecast']}}
+        return {'status':'success','data':[]}
+    s.execute.side_effect=perform
+    answer,status=await a._loop(s,'Проверь данные и добавь покупку',None)
+    assert status=='partial' and 'Следующее действие не выполнено' in answer
+    assert [c.args[0] for c in s.execute.await_args_list]==[names[0],names[1],names[3]]
+
+
+async def test_model_can_reconsider_failed_batch_on_next_round(runtime):
+    a,s,l,_=runtime
+    l.chat.side_effect=[Message(tool_calls=[call('get_weather',{},'1').tool_calls[0],call('add_to_shopping_list',{'title':'Хлеб'},'2').tool_calls[0]]),call('add_to_shopping_list',{'title':'Хлеб'},'3'),Message(content='Хлеб добавлен')]
+    s.execute.side_effect=[{'status':'error','message':'Погода недоступна.'},{'status':'success','data':{'title':'Хлеб'}}]
+    answer,status=await a._loop(s,'Погода и хлеб',None)
+    assert status=='partial' and 'Погода недоступна' in answer and 'Хлеб' in answer
+    assert s.execute.await_count==2 and l.chat.await_count==3
+
+
+def test_catalogue_complete_and_actor_fields_not_exposed():
+    from app.agent.tools import TOOLS, HUMAN_ONLY, available_tools
+    offered=set()
+    for role in ('parent','child'):
+        catalogue=definitions(role)
+        names={d['name'] for d in catalogue}
+        assert len(names)==len(catalogue)
+        assert names=={t.name for t in available_tools(role,dialogue=True)}
+        assert not names & HUMAN_ONLY
+        for d in catalogue:
+            schema=d['inputSchema']
+            assert schema.get('additionalProperties') is False, d['name']
+            assert not {'actor_id','family_id','telegram_id','user_id'} & schema.get('properties',{}).keys(), d['name']
+        offered |= names
+    assert not definitions('unknown')
+    assert offered=={t.name for t in TOOLS.values() if t.group!='control' and t.name not in HUMAN_ONLY}

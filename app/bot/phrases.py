@@ -35,3 +35,9 @@ def study_action(phrase):
     else:
         verb='resume'
     return verb, match['target']
+
+
+def is_greeting(text):
+    phrase=' '.join(text.casefold().rstrip(' \t\n!.?👋🙂😊').split())
+    return phrase in ('прив','привет','приветик','приветствую','хай','здравствуй','здравствуйте',
+                      'доброе утро','добрый день','добрый вечер')

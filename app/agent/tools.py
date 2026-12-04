@@ -125,16 +125,25 @@ TOOLS.update({x.name: x for x in [
     tool('study_evaluate', 'tutor', 'Оценить собственную сессию только после сохранения всех ответов. Сервер проверяет готовность.', 'evaluate', C, session_id=ID),
 ]})
 
+# Dialogue controls use the authenticated MCP host, not domain Registry dispatch.
+DRAFT_ID = (str, Field(pattern=r'^[0-9a-f]{32}$'))
+TOOLS.update({t.name: t for t in (
+    tool('defer_request', 'dialogue', 'Сохранить незавершенную просьбу и задать один необходимый вопрос. remaining — что осталось сделать, включая известные параметры. Не выполняет семейные записи.', 'defer_request', question=(str, Field(min_length=1,max_length=500)), remaining=(str, Field(min_length=1,max_length=2000))),
+    tool('resume_request', 'dialogue', 'Продолжить конкретную сохраненную просьбу только если новое сообщение пользователя относится к ней. ID из контекста. Вызови отдельно перед любыми записями; вернет исходную просьбу и уже выполненные операции. Не исполняет сохраненные действия.', 'resume_request', draft_id=DRAFT_ID),
+    tool('discard_request', 'dialogue', 'Отменить конкретную незавершенную просьбу по явному желанию пользователя. ID из контекста. Не отменяет уже выполненные операции.', 'discard_request', draft_id=DRAFT_ID),
+)})
+
 # Approvals and grading entry points are human-triggered, never autonomous LLM actions.
 HUMAN_ONLY = frozenset({'approve_calendar_change','evaluate_control_answers'})
 
-def available_tools(role):
-    return [t for t in TOOLS.values() if role in t.roles and t.group != 'control' and t.name not in HUMAN_ONLY]
+def available_tools(role, *, dialogue=False):
+    groups = {'control'} if dialogue else {'control', 'dialogue'}
+    return [t for t in TOOLS.values() if role in t.roles and t.group not in groups and t.name not in HUMAN_ONLY]
 
 
 class Registry:
     def __init__(self,diary,tutor,settings=None): self.diary=diary; self.tutor=tutor; self.settings=settings
-    def definitions(self,role): return [t.definition() for t in TOOLS.values() if role in t.roles and t.group!='control' and t.name not in HUMAN_ONLY]
+    def definitions(self,role): return [t.definition() for t in available_tools(role)]
     def diary_for(self,svc):
         if isinstance(self.diary,MockDiaryProvider) and self.settings is not None and not svc.f.is_demo:
             return DisabledDiaryProvider()
@@ -172,7 +181,7 @@ class Registry:
 
     async def _execute(self,svc,name,args):
         t=TOOLS.get(name)
-        if not t or name in HUMAN_ONLY or t.group=='control' or svc.u.role not in t.roles: raise DomainError('Инструмент недоступен для вашей роли.')
+        if not t or name in HUMAN_ONLY or t.group in ('control','dialogue') or svc.u.role not in t.roles: raise DomainError('Инструмент недоступен для вашей роли.')
         parsed=t.schema.model_validate(args).model_dump()
         if name in ('get_shopping_list','get_tasks') and parsed.get('parent_id') is None: parsed.pop('parent_id',None)
         obs.event('tool.validated', tool=name)
@@ -228,4 +237,3 @@ PARALLEL_READS = frozenset({'get_school_plan','get_parents','get_children','get_
 READ_ONLY = PARALLEL_READS | {'get_tasks', 'get_invitations'}
 
 TOOLS['request_clarification']=tool('request_clarification','control','Остановить действие и уточнить отсутствующий или неоднозначный параметр. target — разрешенный инструмент; arguments — ВСЕ уже известные параметры из исходного запроса и подтвержденных чтений (включая описание, дату, получателя, напоминание), а не только уточняемое поле; field — имя уточняемого поля. Не выдумывай данные.', 'clarify', target=(str,Field(min_length=1,max_length=80)), arguments=(dict,Field(default_factory=dict)), field=(str,Field(min_length=1,max_length=40)), query=(str,Field('',max_length=200)))
-READ_GOALS = READ_ONLY | {'get_tasks'}

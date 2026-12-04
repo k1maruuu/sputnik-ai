@@ -3,13 +3,16 @@ import asyncio
 import json
 import re
 import time
+from contextlib import asynccontextmanager
 from uuid import uuid4
 from app import observability as obs
 from app.agent.context import load_context
+from app.agent.budget import history_limit
+from app.agent import drafts
 from app.agent.history import clean
 from app.agent.mcp import MCPClient, ToolServer
 from app.agent.operations import Journal, stable_id
-from app.agent.orchestrator import receipt_answer, render
+from app.agent.receipts import receipt_answer, render
 from app.agent.prompts import SYSTEM_PROMPT
 from app.agent.tools import READ_ONLY, PARALLEL_READS
 from app.agent.state import Flows
@@ -20,11 +23,21 @@ from app.integrations.llm import LLMError, UsageTrace, trace_context
 
 
 class Agent:
-    def __init__(self, llm, registry, sessionmaker):
+    def __init__(self, llm, registry, sessionmaker, *, lock_sessions=None):
         self.llm, self.registry, self.sessions = llm, registry, sessionmaker
+        self.lock_sessions = lock_sessions if lock_sessions is not None else sessionmaker
         self.journal = Journal(sessionmaker)
         self.flows = Flows(sessionmaker, llm.settings, registry, self.journal)
         self.slots = asyncio.Semaphore(llm.settings.agent_concurrency)
+
+    @asynccontextmanager
+    async def slot(self):
+        with obs.phase('agent_queue'):
+            await self.slots.acquire()
+        try:
+            yield
+        finally:
+            self.slots.release()
 
     async def run(self, user, family, text, history=None, request_id=None, *, action=None, direct_tool=None, source_text=None):
         # request_id is assigned by the trusted gateway, not the model.
@@ -37,11 +50,14 @@ class Agent:
         obs.event('agent.started',model=settings.agent_model)
         try:
             async with asyncio.timeout(settings.agent_timeout):
-                async with self.slots:
-                    async with self.sessions.begin() as lock_session:
-                        if not await self.journal.lock(lock_session, rid):
+                async with self.slot():
+                    async with self.lock_sessions.begin() as lock_session:
+                        with obs.phase('request_lock'):
+                            locked = await self.journal.lock(lock_session, rid)
+                        if not locked:
                             raise DomainError('Этот запрос уже обрабатывается.')
-                        row, fresh = await self.journal.start(rid, user)
+                        with obs.phase('journal_start'):
+                            row, fresh = await self.journal.start(rid, user)
                         if row.answer is not None:
                             status = 'replayed'
                             return row.answer
@@ -53,7 +69,7 @@ class Agent:
                         else:
                             server = ToolServer(self.sessions, self.registry, self.journal, settings, user, family.id, rid)
                             server.user_text = text if source_text is None else source_text
-                            server.goal = clean(text, settings)
+                            server.goal = clean(server.user_text, settings)
                             try:
                                 if direct_tool is not None:
                                     handled = await self._direct_tool(server, direct_tool, text)
@@ -81,9 +97,10 @@ class Agent:
                             except Exception:
                                 answer = receipt_answer(await self.journal.receipts(rid), 'Запрос прерван. Остальные действия не подтверждены.')
                                 status = 'partial'
-                        await self.journal.finish(rid, answer, status, {'models': trace.models, 'requests': trace.requests,
-                            'tokens_used': trace.tokens, 'unknown_usage': trace.unknown_usage, 'model_usage': trace.by_model,
-                            'duration_ms': int((time.monotonic()-started)*1000)})
+                        with obs.phase('journal_finish'):
+                            await self.journal.finish(rid, answer, status, {'models': trace.models, 'requests': trace.requests,
+                                'tokens_used': trace.tokens, 'unknown_usage': trace.unknown_usage, 'model_usage': trace.by_model,
+                                'duration_ms': int((time.monotonic()-started)*1000)})
                         return answer
         except TimeoutError:
             status = 'partial'
@@ -95,6 +112,7 @@ class Agent:
             obs.event('agent.completed' if status in ('completed','waiting','replayed') else 'agent.failed', status=status, duration_ms=int((time.monotonic()-started)*1000))
             obs.SCENARIOS.labels(status).inc()
             obs.AGENT_DURATION.observe(time.monotonic() - started)
+            obs.AGENT_LLM_ATTEMPTS.observe(trace.requests)
 
     async def _direct_tool(self, server, direct_tool, text):
         name, args = direct_tool[:2]
@@ -134,6 +152,8 @@ class Agent:
             svc = await server.service(s)
             rows = await self.flows.rows(svc)
             row = next((r for r in rows if r.id == action[0]), None) if action else next((r for r in rows if r.active), None)
+            if action and row and row.payload.get('agent_draft') and action[2] not in ('resume','pause','cancel'):
+                raise DomainError('Кнопка устарела. Запросите действие заново.', 'conflict')
             if action and row and row.payload.get('mcp') and action[2] in ('confirm','reject'):
                 return None  # MCP verifies the exact saved snapshot itself.
             if action and row is None:
@@ -153,17 +173,26 @@ class Agent:
 
     async def _loop(self, server, text, request_id, prior=None):
         settings = self.llm.settings
-        async with self.sessions.begin() as s:
-            svc = await server.service(s)
-            context = await load_context(svc, settings, exclude=request_id)
-            if context['pending_confirmations'] and not prior:
-                await svc.cancel_pending_action()
-                context['pending_confirmation_note'] = 'Предыдущие неподтвержденные операции не исполнялись и теперь устарели. Если пользователь уточняет прежнюю просьбу, создай новое подтверждение с актуальными параметрами.'
+        # Use the cached quota only. Old approval invalidation must precede any
+        # external model I/O, including a failed quota refresh.
+        mode = self.llm.cached_budget_mode()
+        with obs.phase('context'):
+            async with self.sessions.begin() as s:
+                svc = await server.service(s)
+                context = await load_context(svc, settings, exclude=request_id, history_chars=history_limit(settings, mode))
+                if context['pending_confirmations'] and not prior:
+                    converted = await drafts.invalidate_pending(server, svc)
+                    context['pending_confirmations'] = []
+                    context['saved_requests'] = [*converted, *context.get('saved_requests', [])]
+                    context['pending_confirmation_note'] = 'Старые кнопки подтверждения недействительны. Ничего не исполнено по ним. При исправлении или продолжении выбери сохранённую просьбу через resume_request и запроси новое подтверждение с актуальными параметрами.'
+        if server.draft_id:
+            context['saved_requests'] = [r for r in context.get('saved_requests', []) if r['id'] != server.draft_id]
         if prior:
             context['already_committed'] = redact_data([{'tool': n, 'result': r} for n,r in prior], model_secrets(settings))
             text = 'Продолжи только оставшиеся шаги исходной задачи после подтвержденного действия. Не повторяй выполненное. Исходная задача: ' + text
         async with MCPClient(server) as client:
-            tools = await client.tools()
+            with obs.phase('tool_catalogue'):
+                tools = await client.tools()
             goals = getattr(server, 'allowed_goals', None)
             if goals is not None:
                 tools = [t for t in tools if t['function']['name'] in READ_ONLY or t['function']['name'] in goals]
@@ -179,8 +208,9 @@ class Agent:
             calls = 0
             for round_no in range(settings.max_tool_rounds + 1):
                 try:
-                    msg = await self.llm.chat(list(messages), model=settings.agent_model, tools=tools,
-                                              max_tokens=settings.agent_output_tokens)
+                    with obs.phase('model_round'):
+                        msg = await self.llm.chat(list(messages), model=settings.agent_model, tools=tools,
+                                                  max_tokens=settings.agent_output_tokens)
                 except LLMError as exc:
                     return await self._finish_loop(server, results, reason=str(exc))
                 if not msg.tool_calls:
@@ -197,10 +227,12 @@ class Agent:
                     name = call.function.name
                     calls += 1
                     results.append((name, outcome))
-                    if outcome['status'] in ('success', 'queued', 'partial') and outcome.get('data') is not None:
+                    if name not in drafts.CONTROL_TOOLS and outcome['status'] in ('success', 'queued', 'partial') and outcome.get('data') is not None:
                         server.results.append((name, outcome['data']))
                     messages.append({'role': 'tool', 'tool_call_id': call.id,
                                      'content': json.dumps(outcome, ensure_ascii=False, default=str, separators=(',', ':'))})
+                    if name == 'defer_request' and outcome['status'] == 'clarification_required':
+                        return await self._finish_loop(server, results, confirmation=outcome['message'])
                     if outcome['status'] == 'confirmation_required':
                         # Stop before further writes. Neither a model nor a different tool can approve it.
                         if outcome.get('message'):
@@ -222,13 +254,21 @@ class Agent:
                 args = json.loads(call.function.arguments)
                 if not isinstance(args, dict) or name not in names:
                     raise ValueError()
-                return await client.call(name, args)
+                with obs.phase('mcp_call'):
+                    return await client.call(name, args)
             except (ValueError, TypeError):
                 return {'status': 'validation_error', 'message': 'Недоступный инструмент или неверные аргументы.'}
             except DomainError as exc:
                 return {'status': exc.code, 'message': str(exc)}
 
+        # Resume is a context barrier: do not execute arguments invented before
+        # the model has seen the saved goal and committed receipts.
+        if len(calls) > 1 and any(c.function.name == 'resume_request' for c in calls):
+            for call in calls:
+                yield call, {'status': 'deferred', 'message': 'Вызовите resume_request отдельно, затем оцените результат.'}
+            return
         i = 0
+        blocked = False
         while i < len(calls):
             call = calls[i]
             if i >= remaining:
@@ -245,15 +285,22 @@ class Agent:
                     await client.connect()
                 except Exception:
                     # No operation was dispatched; do not retry an uncertain call.
+                    blocked = True
                     for item in batch:
                         yield item, {'status': 'error', 'message': 'Операция не подтверждена: ошибка MCP.'}
                 else:
                     outcomes = await asyncio.gather(*(execute(item) for item in batch))
                     for item, outcome in zip(batch, outcomes):
+                        blocked |= outcome['status'] not in ('success', 'queued')
                         yield item, outcome
                 i += 2
             else:
-                yield call, await execute(call)
+                if blocked and call.function.name not in PARALLEL_READS:
+                    outcome = {'status': 'error', 'message': 'Следующее действие не выполнено: сначала обработайте ошибку предыдущего инструмента.'}
+                else:
+                    outcome = await execute(call)
+                blocked |= outcome['status'] not in ('success', 'queued')
+                yield call, outcome
                 i += 1
 
     async def _finish_loop(self, server, results, content=None, *, reason=None, confirmation=None):
@@ -266,8 +313,15 @@ class Agent:
         special = False
         waiting = bool(confirmation)
         partial = bool(reason)
+        blocked_resume = False
         for name, outcome in results:
             status, data = outcome['status'], outcome.get('data')
+            if status == 'deferred':
+                blocked_resume = True
+                continue
+            if name == 'resume_request' and status == 'success':
+                blocked_resume = False
+                continue
             if status in ('success', 'queued', 'partial', 'confirmation_required'):
                 if data is not None and not (status == 'confirmation_required' and outcome.get('message')):
                     if name not in READ_ONLY:
@@ -286,15 +340,18 @@ class Agent:
                     waiting = True
                 else:
                     partial = True
-            if name in ('create_invitation', 'telegram_message_status', 'get_pending_questions',
+            if name in ('discard_request', 'create_invitation', 'telegram_message_status', 'get_pending_questions',
                         'explain_homework_topic', 'prepare_diary_lesson') or name.startswith('study_'):
                 special = True
+        if blocked_resume:
+            failures.append('Продолжение просьбы не подтверждено. Повторите уточнение.')
+            partial = True
         if reason or failures or confirmation or any(n == 'create_invitation' for n, _ in writes):
             # Recover committed writes even if the tool transport lost its reply. Invitation tickets
             # may reach Telegram only from the durable journal, never from model/tool prose.
             writes = [(n, d) for n, d in writes if n != 'create_invitation']
             for name, data in await self.journal.receipts(server.rid):
-                if name in READ_ONLY or name == 'dialog_action':
+                if name in READ_ONLY or name in drafts.CONTROL_TOOLS or name == 'dialog_action':
                     continue
                 entry = (name, data if name == 'create_invitation' else redact_data(data, secrets))
                 if entry not in writes:
@@ -305,12 +362,18 @@ class Agent:
         def unique(entries):
             return list({json.dumps([n,d],ensure_ascii=False,sort_keys=True,default=str):(n,d) for n,d in entries}.values())
         status = 'waiting' if waiting else 'partial' if partial else 'completed'
+        still_pending = await drafts.finish(server, status)
+        if still_pending and status == 'completed':
+            status = 'waiting'
+            answer = (answer + '\n\nПросьба сохранена; новых действий не подтверждено.').strip()
         if special or failures or reason or confirmation or not answer:
             # Do not let prose turn a queued, failed, unconfirmed or partial action into success.
             notes = '\n'.join(dict.fromkeys([*failures, *([confirmation] if confirmation else []), *([reason] if reason else [])]))
             if not notes and not reads and not writes:
                 notes = 'Не удалось сформировать ответ. Повторите запрос.'
                 status = 'partial'
+            if still_pending and status == 'partial':
+                notes = (notes + '\n\nНезавершённая просьба сохранена. Напишите «Продолжить».').strip()
             return receipt_answer(unique(reads + writes), notes), status
         if writes:
             # Ordinary successful writes may have a useful natural-language answer or follow-up.

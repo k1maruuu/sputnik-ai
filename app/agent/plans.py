@@ -20,22 +20,6 @@ TERMINAL_STEP=('completed','skipped')
 COMMANDS={'/plans','/plan_resume','/plan_cancel','/plan_skip','/plan_answer'}
 
 
-def valid_steps(text, steps):
-    """The planner may partition, not rewrite or invent user requests."""
-    if not 2<=len(steps)<=8: return False
-    # Conditional and alternative branches are not an unconditional queue.
-    if re.search(r"\b(?:если|иначе|или|либо|вместо|кроме|пока не)\b",text,re.I): return False
-    offset=0
-    def separators(s):
-        return not re.sub(r'\b(?:и|а|затем|потом|также|ещ[её]|после этого)\b|[\s,.;!?:—–-]', '',s,flags=re.I)
-    for step in steps:
-        part=step.request.strip()
-        index=text.find(part,offset)
-        if not part or index<0 or not separators(text[offset:index]): return False
-        offset=index+len(part)
-    return separators(text[offset:])
-
-
 def step_id(plan_id,index,attempt):
     return stable_id('plan-step',plan_id,index,attempt)
 

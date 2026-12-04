@@ -12,11 +12,9 @@ from app.domain.models import (DialogFlow, EventChange, Event, User, Task, TaskO
 from app.domain.services import DomainError, require, local_dt, finish_event_change
 from app.agent.tools import TOOLS,available_tools
 from app.security import valid_city, redact_text, model_secrets
-from app.agent.clarification import PROMPTS, OBJECT_FIELDS, missing_slot, parse_slot, new_topic, recover_explicit_slots
-from app.agent.dialogue import Followup, exact_followup, interpret, can_retarget
+from app.agent.clarification import PROMPTS, OBJECT_FIELDS, missing_slot, parse_slot, new_topic
 from app.agent.operations import stable_id
-from app.agent.budget import simple_tutor_context
-from app.agent.orchestrator import render
+from app.agent.receipts import render
 from app import observability as obs
 
 IDLE='IDLE'; CLARIFICATION_REQUIRED='CLARIFICATION_REQUIRED'; CONFIRMATION_REQUIRED='CONFIRMATION_REQUIRED'
@@ -62,8 +60,8 @@ def pending_result(row):
 
 
 class Flows:
-    def __init__(self,sessions,settings,registry,journal,llm=None):
-        self.sessions=sessions; self.settings=settings; self.registry=registry; self.journal=journal; self.llm=llm
+    def __init__(self,sessions,settings,registry,journal):
+        self.sessions=sessions; self.settings=settings; self.registry=registry; self.journal=journal
 
     async def lock_user(self,svc):
         actor=await svc.s.get(User,svc.u.id,with_for_update=True,populate_existing=True)
@@ -215,16 +213,16 @@ class Flows:
         r=await svc.s.get(ReminderRule,args['rule_id'],with_for_update=True); require(r and r.user_id==svc.u.id and r.active,'Напоминание не найдено.','not_found')
         return stable_id(r.id,r.title,r.recurrence,r.weekdays,r.start_date.isoformat(),r.local_time,r.active,getattr(r,'version',1)),f'Отменить напоминание «{r.title}»?'
 
-    async def prepare(self,svc,name,args,forced=None,query='',row=None,confirmed=False,small_tutor=False,source=''):
+    async def prepare(self,svc,name,args,forced=None,query='',row=None,confirmed=False,source=''):
         try:
-            return await self._prepare(svc,name,args,forced,query,row,confirmed,small_tutor,source)
+            return await self._prepare(svc,name,args,forced,query,row,confirmed,source)
         except Exception:
             label=name if name in TOOLS else 'unknown'
             obs.TOOLS.labels(label,'rejected').inc(); obs.ERRORS.labels('tool').inc()
             obs.event('tool.failed', tool=label,status='preflight')
             raise
 
-    async def _prepare(self,svc,name,args,forced=None,query='',row=None,confirmed=False,small_tutor=False,source=''):
+    async def _prepare(self,svc,name,args,forced=None,query='',row=None,confirmed=False,source=''):
         """Return pending state or validated arguments. Existing state is updated in place."""
         t=TOOLS.get(name); require(t in available_tools(svc.u.role),'Это действие выполняется через меню участником с подходящей ролью.','forbidden')
         require(isinstance(args,dict) and set(args)<=set(t.schema.model_fields),'Некорректные параметры.','validation_error')
@@ -265,7 +263,7 @@ class Flows:
                 if parsed is None: parts=partial
             choices,truncated=await self.candidates(svc,name,field,args,query)
             if field in OBJECT_FIELDS and not choices: raise DomainError('Нет доступных объектов для выбора.','not_found')
-            payload={'tool':name,'args':args,'field':field,'choices':choices,'truncated':truncated,'parts':parts,'question':question,'small_tutor':bool(small_tutor and t.group=='tutor')}
+            payload={'tool':name,'args':args,'field':field,'choices':choices,'truncated':truncated,'parts':parts,'question':question}
             # Keep the original request as context, not executable instructions.
             # Never replace it with a short answer like '10:30'.
             original=(row.payload.get('source') if row else None) or source
@@ -357,50 +355,10 @@ class Flows:
             return {**pending_result(target),'final_status':'waiting'}
         if not active: return None
         p=active.payload
-        semantic=None
-        if not action and self.llm is not None:
-            if active.status==CLARIFICATION_REQUIRED and p.get('source') and ' '.join(cmd.split())==' '.join(p['source'].casefold().split()):
-                if p['tool']=='create_task' and p['field']=='description':
-                    original_day=active.created_at.astimezone(ZoneInfo(svc.f.timezone)).date() if active.created_at else svc.today
-                    recovered=await recover_explicit_slots(self.llm,'create_task',p['args'],'description',p['source'],original_day)
-                    if recovered.get('description'):
-                        semantic=Followup(intent='answer',value=recovered['description'])
-                if semantic is None:
-                    return {**pending_result(active),'final_status':'waiting'}
-            if cmd in ('отмена','отмени','не надо','передумал','передумала') and active.status==CLARIFICATION_REQUIRED:
-                return await self.intercept(svc,'/cancel',rid)
-            if active.status==CLARIFICATION_REQUIRED and p['field'] in OBJECT_FIELDS:
-                labels=[c['label'].casefold() for c in p.get('choices',[])]
-                # Do not let the model break a tie between equally matching names.
-                if cmd and not cmd.isdecimal() and labels.count(cmd)!=1 and sum(cmd in label for label in labels)>1:
-                    return {'message':'Подходит несколько вариантов. '+prompt(active),'final_status':'waiting'}
-            exact=(active.status==CONFIRMATION_REQUIRED and cmd in ('да','нет','подтвердить','отклонить','подтверждаю','отмена')) or (active.status==CLARIFICATION_REQUIRED and exact_followup(p['field'],text,svc.today,p.get('choices',[]),p.get('parts')))
-            if not exact and semantic is None:
-                children=await svc.children() if active.status==CLARIFICATION_REQUIRED and svc.u.role=='parent' and can_retarget(p['tool'],p['args']) else []
-                semantic=await interpret(self.llm,p,active.status,text,svc.today,children)
-                if semantic is None:
-                    return {'message':'Не удалось уверенно понять ответ. '+prompt(active),'final_status':'waiting'}
-                if semantic.next_request and p.get('next_request'):
-                    return {'message':'Сначала завершим текущую просьбу и уже сохраненную следующую. '+prompt(active),'final_status':'waiting'}
-                if semantic.intent=='clarify':
-                    if active.status==CONFIRMATION_REQUIRED:
-                        # A later literal yes must refer to the unchanged snapshot,
-                        # not a model-generated question with a different meaning.
-                        return {'message':'Не понял, подтверждаете ли вы действие. '+prompt(active),'final_status':'waiting'}
-                    async def ask_again():
-                        active.payload={**p,'followup_question':semantic.question}; touch(active)
-                        return {**pending_result(active),'final_status':'waiting'}
-                    return await self.journal.mutate(svc.s,rid,'dialog_action',{'flow':active.id,'revision':active.revision},ask_again)
-                if semantic.intent=='new':
-                    active.active=False; touch(active); await self.trim(svc); return {'route_new':True,'semantic_switch':True}
-                if semantic.intent in ('cancel','pause'):
-                    # Route through the same durable control path; never confirm via model.
-                    return await self.intercept(svc,'/cancel' if semantic.intent=='cancel' else '/pause',rid)
-                if active.status==CONFIRMATION_REQUIRED:
-                    return {'message':prompt(active),'final_status':'waiting'}
-        elif not action and new_topic(text):
+        # Legacy explicit slot replies and confirmations remain deterministic.
+        if not action and new_topic(text):
             active.active=False; touch(active); await self.trim(svc); return {'route_new':True}
-        queued=(semantic.next_request if semantic and semantic.next_request else p.get('next_request'))
+        queued=p.get('next_request')
 
         def preserve_queue():
             if queued and active.status in PENDING:
@@ -427,54 +385,12 @@ class Flows:
                 elif action:
                     return {'message':'Кнопка недоступна для этого сценария.','final_status':'failed'}
                 else:
-                    reply=semantic.value if semantic else text
-                    corrected=dict(p['args']); p_choices=p.get('choices',[])
-                    if semantic and semantic.intent=='correct':
-                        for key,raw in semantic.changes.items():
-                            updated,_=parse_slot(key,raw,svc.today)
-                            if updated is None:
-                                return {'message':PROMPTS.get(key,'Уточните исправление.'),'final_status':'waiting'}
-                            corrected[key]=updated
-                        if semantic.recipient:
-                            if svc.u.role!='parent' or not can_retarget(p['tool'],corrected):
-                                return {'message':'Смену получателя здесь нужно начать отдельной просьбой. '+prompt(active),'final_status':'waiting'}
-                            matches=[x for x in children if x['label'].strip().casefold()==semantic.recipient.strip().casefold()]
-                            if len(matches)==1 and (not matches[0]['label'].endswith(tuple(f' ({n})' for n in range(1,len(children)+1))) or matches[0]['label'].casefold() in text.casefold()):
-                                corrected['child_id']=matches[0]['id']
-                            else:
-                                # Retain any explicitly supplied answer before asking for the actual recipient.
-                                corrected.pop('child_id',None)
-                                if reply and p['field']!='child_id':
-                                    supplied,extra=parse_slot(p['field'],reply,svc.today,p.get('choices',[]),p.get('parts'))
-                                    if supplied is not None: corrected[p['field']]=supplied
-                                    for key in ('day','clock'):
-                                        if key in extra and key in TOOLS[p['tool']].schema.model_fields: corrected[key]=extra[key]
-                                pending,_=await self.prepare(svc,p['tool'],corrected,forced='child_id',row=active,small_tutor=p.get('small_tutor',False))
-                                return {**pending,'message':'Не удалось однозначно определить школьника. '+pending['message'],'final_status':'waiting'}
-                            if p['field']=='child_id':
-                                # A new recipient replaces the old selection, not an ordinal in a stale list.
-                                # Use a fresh candidate instead of resolving against the old displayed list below.
-                                reply='#'+str(corrected['child_id'])
-                                p_choices=[{'value':corrected['child_id'],'label':matches[0]['label']}]
-                            else: p_choices=p.get('choices',[])
-                        else: p_choices=p.get('choices',[])
-                        # Keep the same pending tool. All corrected arguments
-                        # still pass normal preflight and role checks before execution.
-                        if not reply or (p['field'] in OBJECT_FIELDS and not (semantic.recipient and p['field']=='child_id')):
-                            # Candidate lists may depend on the corrected fields. Never reuse
-                            # an object selection against a changed search context.
-                            if p.get('parts') and p['field'] in ('starts_at','when','new_time'):
-                                part=p['parts']; corrected[p['field']]=part.get('day') or part.get('clock')
-                            pending,_=await self.prepare(svc,p['tool'],corrected,forced=p['field'],row=active,small_tutor=p.get('small_tutor',False))
-                            return {**pending,'final_status':'waiting'}
-                    value,parts=parse_slot(p['field'],reply or '',svc.today,p_choices,p.get('parts'))
-                    if p.get('truncated') and not (semantic and semantic.recipient and p['field']=='child_id') and p['field'] in OBJECT_FIELDS and not (text.strip().isdecimal() or text.strip().startswith('#') or text.strip().casefold() in ('первый','второй','третий','четвертый','четвёртый','пятый') or any(text.strip().casefold()==c['label'].casefold() for c in p.get('choices',[]))): value=None
+                    value,parts=parse_slot(p['field'],text,svc.today,p.get('choices',[]),p.get('parts'))
+                    if p.get('truncated') and p['field'] in OBJECT_FIELDS and not (text.strip().isdecimal() or text.strip().startswith('#') or text.strip().casefold() in ('первый','второй','третий','четвертый','четвёртый','пятый') or any(text.strip().casefold()==c['label'].casefold() for c in p.get('choices',[]))): value=None
                 if value is None:
-                    if not action and corrected!=p['args']:
-                        active.payload={**p,'args':corrected,'parts':parts}; touch(active)
-                    elif parts!=p.get('parts',{}): active.payload={**p,'parts':parts}; touch(active)
+                    if parts!=p.get('parts',{}): active.payload={**p,'parts':parts}; touch(active)
                     return {**pending_result(active),'final_status':'waiting'}
-                args={**(corrected if not action else p['args']),p['field']:value}
+                args={**p['args'],p['field']:value}
                 if p['field'] in ('day','clock'):
                     for key in ('day','clock'):
                         if key in parts and key in TOOLS[p['tool']].schema.model_fields: args[key]=parts[key]
@@ -484,22 +400,16 @@ class Flows:
             name=p['tool']; active.status=EXECUTING; touch(active)
             try:
                 async with svc.s.begin_nested():
-                    if self.llm is not None and name=='create_task' and p.get('source') and missing_slot(name,args):
-                        original_day=active.created_at.astimezone(ZoneInfo(svc.f.timezone)).date() if active.created_at else svc.today
-                        args=await recover_explicit_slots(self.llm,name,args,None,p['source'],original_day)
                     if name=='mark_task_done' and p.get('field')=='oid':
                         selected=next((x for x in p.get('choices',[]) if x['value']==args.get('oid')),None)
                         if selected:
                             occurrence,_=await svc.occurrence(args['oid'])
                             require(occurrence.attempt==selected.get('attempt',0),'Поручение возвращено на доработку. Выберите его заново.','conflict')
-                    pending,validated=await self.prepare(svc,name,args,row=active,confirmed=confirmed,small_tutor=p.get('small_tutor',False))
+                    pending,validated=await self.prepare(svc,name,args,row=active,confirmed=confirmed)
                     if pending: return {**pending,'final_status':'waiting'}
-                    token=simple_tutor_context.set(bool(p.get('small_tutor') and TOOLS[name].group=='tutor'))
-                    try:
-                        if confirmed and name in ('add_to_shopping_list','add_shopping_items'):
-                            result=await getattr(svc,TOOLS[name].method)(**validated,allow_duplicates=True)
-                        else: result=await self.registry.execute(svc,name,validated)
-                    finally: simple_tutor_context.reset(token)
+                    if confirmed and name in ('add_to_shopping_list','add_shopping_items'):
+                        result=await getattr(svc,TOOLS[name].method)(**validated,allow_duplicates=True)
+                    else: result=await self.registry.execute(svc,name,validated)
                     require(isinstance(result,(dict,list)) and not (isinstance(result,dict) and 'error' in result),'Операция не подтверждена.')
                     if isinstance(result,dict) and result.get('pending_approval'):
                         await self.waiting_parent(svc,name,validated,result,active)

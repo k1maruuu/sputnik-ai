@@ -12,7 +12,7 @@ from app.domain.models import HomeworkSession, Notification, Family, User, Paren
 from app.domain.services import Services, DomainError
 from app.domain.tutor import Tutor, Lesson, Evaluation, report_parts
 from app.agent.tools import Registry, TOOLS, HUMAN_ONLY
-from app.agent.orchestrator import render
+from app.agent.receipts import render
 from app.config import Settings
 
 
@@ -33,7 +33,7 @@ def setup():
         f=Family(id=1,city='Якутск',timezone='Asia/Yakutsk'); other=Family(id=2,city='Якутск',timezone='Asia/Yakutsk')
         child=User(id=11,family_id=1,role='child',name='Synthetic',grade=6); parent=User(id=12,family_id=1,role='parent',name='Synthetic'); parent2=User(id=13,family_id=1,role='parent',name='Synthetic'); outsider=User(id=21,family_id=2,role='child',name='Synthetic')
         db.add_all([f,other,child,parent,parent2,outsider,ParentChildLink(parent_id=12,child_id=11),ParentChildLink(parent_id=13,child_id=11)]); db.commit()
-        settings=Settings(_env_file=None,large_model_enabled=False)
+        settings=Settings(_env_file=None)
         llm=SimpleNamespace(settings=settings,budget_mode=AsyncMock(return_value='normal'),json=AsyncMock())
         tutor=Tutor(llm,SimpleNamespace(retrieve=AsyncMock(return_value=[])))
         s=AsyncFacade(db)

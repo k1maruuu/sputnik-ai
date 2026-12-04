@@ -1,14 +1,7 @@
-"""Routing policy and factual presentation of committed results."""
+"""Factual presentation of committed results."""
 import json
 from datetime import date, datetime
-from app.agent.tools import TOOLS, READ_ONLY, PARALLEL_READS
-from app.agent.router import elementary_weather
 
-GROUP_GUIDANCE = {
-    'family':'Работай с поручениями, покупками и отчетами через инструменты family.',
-    'calendar':'Работай с дневником, календарями, погодой и напоминаниями через calendar.',
-    'tutor':'Для обучения используй tutor; не решай домашнее задание за ученика.',
-}
 REPEATS = {'once':'разово','daily':'каждый день','weekly':'каждую неделю','weekdays':'по выбранным дням'}
 
 LABELS = {'create_task_after_school':'Поручение после уроков создано','set_morning_summary':'Утренняя сводка настроена','prepare_diary_lesson':'Учебная сессия создана','add_shopping_items':'Покупки добавлены','save_diary_lesson':'Урок сохранен','save_diary_homework':'Домашнее задание сохранено','delete_diary_entry':'Запись дневника удалена','get_pending_calendar_changes':'Ожидающие согласования','set_event_reminder':'Напоминание события изменено','edit_reminder':'Напоминание изменено','create_task':'Поручение создано', 'create_calendar_event':'Событие создано',
@@ -25,19 +18,9 @@ LABELS = {'create_task_after_school':'Поручение после уроков
     'explain_homework_topic':'Учебная сессия создана', 'evaluate_control_answers':'Результат проверки'}
 
 
-def choose_model(settings, route, text=''):
-    if (route and route.groups==['calendar'] and route.complexity=='simple'
-            and route.needs_tools and not route.scenario and elementary_weather(text)
-            and settings.router_tools_verified):
-        return settings.router_model
-    return settings.agent_model
-
-
-def can_parallel(names):
-    return bool(names) and all(name in PARALLEL_READS for name in names)
-
-
 def render(name, data):
+    if name == 'discard_request':
+        return data['message']
     if name in ('get_latest_task_reminder', 'retry_notification') and isinstance(data, dict):
         return data['message']
     if name == 'set_voice_reply':

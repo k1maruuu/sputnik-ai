@@ -68,10 +68,13 @@ async def school_plan(svc, day, child_id=None, *, include_homework=True, provide
             return default
 
     async def forecast(city):
-        try: return await weather(city,day)
+        try:
+            value = await weather(city,day)
         except (DomainError,OSError,TimeoutError):
+            value = None
+        if value is None:
             result['unavailable'].append('Погода')
-            return None
+        return value
 
     # SQLAlchemy sessions cannot be used concurrently. The independent HTTP request
     # overlaps the sequential database reads, without sharing their transaction.
@@ -157,7 +160,6 @@ async def prepare_lesson(svc,tutor,day,subject,homework_id=None,count=3,provider
     require(rows,'Домашнее задание по этому предмету не найдено.','not_found')
     require(len(rows)==1,'Выберите домашнее задание.','clarification_required')
     item=rows[0]
-    # First extract the actual theme, then the existing tutor searches RAG and
-    # conducts the saved learning session at the student's grade.
-    topic=await tutor.diary_topic(item['subject'],item['task'])
-    return await tutor.lesson(svc,topic,item['subject'],count,homework_context=item['task'])
+    # One structured generation extracts the theme and produces the lesson.
+    # Retrieval uses the authorized original diary text, not an extra LLM call.
+    return await tutor.lesson(svc,item['task'],item['subject'],count,infer_topic=True)

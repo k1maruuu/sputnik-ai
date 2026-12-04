@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import httpx
 import pytest
-from app.agent.budget import compact_history, quota_mode, response_limit, history_limit
+from app.agent.budget import quota_mode, history_limit
 from app.config import Settings
 from app.domain.services import DomainError
 from app.domain.tutor import Tutor, Lesson, Evaluation
@@ -25,8 +25,6 @@ def test_absolute_thresholds_and_context_limits():
     assert quota_mode(s,{'remainingTokens':100000,'remaining':100})=='normal'
     assert quota_mode(s,{'remainingTokens':18000,'remaining':100})=='economy'
     assert history_limit(s,'critical')<history_limit(s,'normal')
-    assert response_limit(s,'critical')<response_limit(s,'normal')
-    assert compact_history([{'role':'user','content':'long text'},{'role':'assistant','content':'OK'}],2)==[]
 
 
 
@@ -42,18 +40,18 @@ VALID={'explanation':'Дроби — части целого.', 'questions':[{'q
 async def test_default_tutor_uses_medium_once():
     tutor,llm=fake_tutor()
     llm.json.return_value=VALID
-    await tutor.structured([],Lesson,lambda x:len(x.questions)==2,small=True)
+    await tutor.structured([],Lesson,lambda x:len(x.questions)==2)
     assert [c.args[1] for c in llm.json.await_args_list]==[llm.settings.agent_model]
 
 
-async def test_medium_then_large_on_invalid_schema_even_with_legacy_small_flag():
-    tutor,llm=fake_tutor(tutor_small_verified=True)
+async def test_retry_uses_same_model_on_invalid_schema():
+    tutor,llm=fake_tutor()
     llm.json.side_effect=[{'bad':1},VALID]
-    await tutor.structured([],Lesson,lambda x:len(x.questions)==2,small=True)
+    await tutor.structured([],Lesson,lambda x:len(x.questions)==2)
     assert [c.args[1] for c in llm.json.await_args_list]==[llm.settings.agent_model,llm.settings.agent_model]
 
 
-async def test_large_only_after_medium_failure_and_normal_quota():
+async def test_invalid_grade_retries_same_model_with_normal_quota():
     tutor,llm=fake_tutor()
     llm.json.side_effect=[{'points':[3],'feedback':'invalid'}, {'points':[2],'feedback':'ok'}]
     result=await tutor.structured([],Evaluation,lambda x:x.points==[2])
@@ -62,7 +60,7 @@ async def test_large_only_after_medium_failure_and_normal_quota():
 
 
 @pytest.mark.parametrize('mode',['economy','critical','unknown'])
-async def test_no_large_under_budget_pressure(mode):
+async def test_no_structured_retry_under_budget_pressure(mode):
     tutor,llm=fake_tutor(mode)
     llm.json.return_value={}
     with pytest.raises(DomainError): await tutor.structured([],Lesson,lambda x:True)
@@ -70,9 +68,9 @@ async def test_no_large_under_budget_pressure(mode):
 
 
 async def test_no_escalation_on_nonfallback_error():
-    tutor,llm=fake_tutor(tutor_small_verified=True)
+    tutor,llm=fake_tutor()
     llm.json.side_effect=LLMError('quota exhausted')
-    with pytest.raises(LLMError): await tutor.structured([],Lesson,lambda x:True,small=True)
+    with pytest.raises(LLMError): await tutor.structured([],Lesson,lambda x:True)
     assert llm.json.await_count==1
 
 
@@ -85,7 +83,7 @@ async def test_large_transport_guard_and_attempt_budget():
     llm=LLM(settings(agent_max_llm_requests=3),transport=httpx.MockTransport(respond))
     trace=UsageTrace(); token=trace_context.set(trace)
     try:
-        with pytest.raises(LLMError,match='Единственная'): await llm.chat([],model=llm.settings.tutor_model)
+        with pytest.raises(LLMError,match='Единственная'): await llm.chat([],model='GigaChat/GigaChat-4-708B-A41')
         assert paths==[]
         for _ in range(3): await llm.chat([])
         with pytest.raises(LLMError,match='лимит запросов модели'): await llm.chat([])
@@ -105,7 +103,7 @@ async def test_stale_normal_quota_cannot_enable_large():
         assert await llm.budget_mode()=='normal'
         await llm.usage(force=True)
         assert await llm.budget_mode()=='unknown'
-        with pytest.raises(LLMError,match='Единственная'): await llm.chat([],model=llm.settings.tutor_model)
+        with pytest.raises(LLMError,match='Единственная'): await llm.chat([],model='GigaChat/GigaChat-4-708B-A41')
         assert count==2
     finally: await llm.client.aclose()
 

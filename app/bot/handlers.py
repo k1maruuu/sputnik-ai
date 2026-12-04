@@ -14,11 +14,9 @@ from app.bot.onboarding import Onboarding, NAME, NOTE, CODE, TOKEN, INVITE_LINK,
 from app.bot.keyboards import flow_keyboard, resume_keyboard, parse_flow_callback, ui_keyboard, study_keyboard, approval_keyboard
 from app.agent.state import prompt as flow_prompt
 from app.agent.mcp import confirmation_text
-from app.agent.history import clean, record, recent
+from app.agent.history import clean, record
 from app.domain.models import ChatMessage, DialogFlow, AgentRequest, AgentOperation
 from sqlalchemy import delete, update
-from app.agent.router import is_greeting
-from app.agent.budget import HISTORY_TURNS
 from app.domain.models import User,Family,Task
 from app.domain.services import Accounts,Services,DomainError,require
 from app.integrations.weather import weather
@@ -621,18 +619,23 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             async with redis.lock(f'lock:{u.id}',timeout=settings.agent_timeout+60,blocking_timeout=1):
                 await record(sessions,settings,u.id,request_id,'user',source_text)
                 action=None
-                row=await agent.flows.active(u)
-                if row and not row.payload.get('mcp'): row=None
-                if row and text.strip().casefold() in ('да','нет','подтверждаю','отмена','/cancel'):
+                confirmation_reply = text.strip().casefold() in ('да','нет','подтверждаю','отмена','/cancel')
+                row=await agent.flows.active(u) if confirmation_reply else None
+                if row and (not row.payload.get('mcp') or row.status != 'CONFIRMATION_REQUIRED'): row=None
+                if row:
                     # A positive reply must refer to the current confirmation, not arbitrary history.
                     quoted=m.reply_to_message
                     async with sessions() as s:
-                        old=await recent(Services(s,u,f),limit=2,exclude=request_id)
-                    last=old[-1]['content'] if old and old[-1]['role']=='assistant' else ''
-                    explicit=quoted and quoted.from_user and quoted.from_user.id==m.bot.id and confirmation_text(row) in (quoted.text or '')
+                        last=await s.scalar(select(ChatMessage).where(ChatMessage.user_id==u.id,
+                            ChatMessage.family_id==f.id,ChatMessage.event_key!=request_id).order_by(ChatMessage.id.desc()).limit(1))
                     accepted=text.strip().casefold() in ('да','подтверждаю')
-                    if not accepted or explicit or confirmation_text(row) in last:
+                    if text.strip().casefold() == '/cancel':
+                        action=(row.id,row.revision,'reject')
+                    elif last and last.role=='assistant' and confirmation_text(row) in last.content and (
+                            not quoted or quoted.from_user and quoted.from_user.id==m.bot.id and last.event_key==f'out:{quoted.message_id}'):
                         action=(row.id,row.revision,'confirm' if accepted else 'reject')
+                    else:
+                        return await m.answer('Уточните действие или используйте кнопку актуального подтверждения.')
                 async with processing(m):
                     result=await agent.run(u,f,text,request_id=request_id,action=action,source_text=source_text,direct_tool=direct_tool)
                 result=await child_names_in_answer(u,f,result)
@@ -1297,7 +1300,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
         calendar=re.fullmatch(r'(?:покажи\s+)?(?:только\s+)?семейный календарь(?: на (сегодня|завтра|\d{4}-\d{2}-\d{2}))?',phrase)
         if calendar:
             return await family_calendar(m,calendar[1])
-        if is_greeting(text): return await start(m)
+        if phrases.is_greeting(text): return await start(m)
         if phrase in ('продолжить','продолжить просьбу','продолжить отложенную просьбу'):
             return await talk(m,'/resume')
         requested=re.fullmatch(r'продолжи(?:ть)? (?:отложенную )?просьбу (.+)',phrase)
@@ -1306,6 +1309,7 @@ def build_router(settings,sessions,agent,llm,rag,redis):
             flows=await agent.flows.suspended(u)
             matches=[row for row in flows if query in (
                 phrases.normalized(row.payload.get('source') or ''),
+                phrases.normalized(row.payload.get('remaining') or ''),
                 phrases.normalized(row.payload.get('args',{}).get('description') or ''),
                 phrases.normalized(row.payload.get('args',{}).get('title') or ''),
             )]

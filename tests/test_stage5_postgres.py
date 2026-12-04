@@ -17,7 +17,7 @@ pytestmark=pytest.mark.skipif(not os.getenv('TEST_DATABASE_URL'),reason='require
 async def test_learning_progress_and_parent_report_on_postgres():
     engine=create_async_engine(os.environ['TEST_DATABASE_URL']); sessions=async_sessionmaker(engine,expire_on_commit=False)
     pid=secrets.randbelow(10**12)+10**12; cid=pid+10**12
-    settings=Settings(_env_file=None,large_model_enabled=False)
+    settings=Settings(_env_file=None)
     model=SimpleNamespace(settings=settings,budget_mode=AsyncMock(return_value='normal'),json=AsyncMock())
     tutor=Tutor(model,SimpleNamespace(retrieve=AsyncMock(return_value=[])))
     model.json.return_value={'subject':'Математика','explanation':'Дробь — часть целого.', 'questions':[{'question':'Что значит 1/2?','criterion':'Половина'},{'question':'Что значит 1/4?','criterion':'Четверть'}]}
