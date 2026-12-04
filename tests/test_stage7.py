@@ -338,11 +338,11 @@ async def test_batch_shopping_and_linked_message(family,monkeypatch):
     await p.add_items(['Хлеб','Молоко','Яйца'])
     await outsider.add_items(['Чужое'])
     result=await registry.execute(p,'shopping_batch',{'action':'buy','scope':'all'})
-    assert result['affected_count']==3 and result['remaining_count']==3
+    assert result['affected_count']==3 and result['remaining_count']==3 and result['unpurchased_count']==0
     result=await registry.execute(p,'shopping_batch',{'action':'unbuy','scope':'ids','item_ids':[(await p.shopping())[0]['id']]})
     assert result['affected_count']==1
     result=await registry.execute(p,'shopping_batch',{'action':'delete','scope':'purchased'})
-    assert result['affected_count']==2 and result['remaining_count']==1
+    assert result['affected_count']==2 and result['remaining_count']==1 and result['unpurchased_count']==1
     foreign_id=(await outsider.shopping())[0]['id']
     with pytest.raises(DomainError):
         await registry.execute(p,'shopping_batch',{'action':'delete','scope':'ids','item_ids':[foreign_id]})

@@ -1,4 +1,5 @@
 """Parent reports use family-local dates; never query another parent's inbox."""
+import re
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from sqlalchemy import select, or_, func
@@ -24,8 +25,21 @@ def report_dates(today, start=None, end=None, period='week'):
     return first,last
 
 
+def notification_text(text,kind):
+    if kind=='task_reminder': return re.sub(r'^(🛰️ Поручение) #\d+:',r'\1:',text)
+    if kind in ('task_done','recurring_done'): return re.sub(r'^(🛰️ Выполнено) #\d+:',r'\1:',text)
+    if kind=='task_comment':
+        return re.sub(r'^(💬 Комментарий к поручению|Поручение) #\d+',r'\1',text)
+    if kind=='calendar_result': return re.sub(r'^Запрос №\d+:','Запрос:',text)
+    if kind=='calendar_request':
+        text=re.sub(r' · запрос №\d+(?=\n)','',text,count=1)
+        return re.sub(r'\n\nНапишите «Согласуй запрос №\d+» или «Отклони запрос №\d+»\.$','',text)
+    if kind=='homework_report': return re.sub(r'^📚 Сессия №\d+','📚 Итог занятия',text)
+    return text
+
+
 def notification_row(n,tz):
-    return {'id':n.id,'kind':n.kind,'status':n.status,'text':n.text,'attempts':n.attempts,
+    return {'id':n.id,'kind':n.kind,'status':n.status,'text':notification_text(n.text,n.kind),'attempts':n.attempts,
             'created_at':local(n.created_at,tz),'sent_at':local(n.sent_at,tz),
             'last_attempt_at':local(n.last_attempt_at,tz),'terminal_at':local(n.terminal_at,tz)}
 

@@ -99,7 +99,7 @@ class Flows:
         limit=self.settings.flow_choices_limit
         # Query only objects accessible to the current actor. No options supplied by LLM.
         if field=='invitation_id':
-            rows=[{'value':x['id'],'label':('Школьник' if x['role']=='child' else 'Родитель')+f' · до {x["expires_at"]} · #{x["id"]}'} for x in await svc.get_invitations()]
+            rows=[{'value':x['id'],'label':('Школьник' if x['role']=='child' else 'Родитель')+f' · до {x["expires_at"]}'} for x in await svc.get_invitations()]
         elif field=='parent_id':
             rows=[{'value':x['id'],'label':x['label']+(f" — {x['name']}" if x['alias'] else '')} for x in await svc.parent_profiles()]
         elif field=='child_id':
@@ -115,26 +115,26 @@ class Flows:
                     await svc.tasks()
                     q=q.where(TaskOccurrence.day<=svc.today,or_(Task.recurrence=='once',TaskOccurrence.day==svc.today,TaskOccurrence.attempt>0))
                 data=(await svc.s.execute(q.order_by(TaskOccurrence.due_at,TaskOccurrence.id).limit(101))).all()
-                rows=[{'value':o.id,'label':f'{t.description} · {o.day} · #{o.id}','attempt':o.attempt} for o,t in data]
+                rows=[{'value':o.id,'label':f'{t.description} · {o.day} · {t.local_time}','attempt':o.attempt} for o,t in data]
             else:
                 data=(await svc.s.scalars(select(Task).where(Task.family_id==svc.f.id,Task.child_id.in_(ids),Task.active.is_(True)).order_by(Task.id).limit(101))).all()
-                rows=[{'value':x.id,'label':f'{x.description} · #{x.id}'} for x in data]
+                rows=[{'value':x.id,'label':f'{x.description} · {x.start_date} {x.local_time}'} for x in data]
                 if name=='reassign_task':
-                    rows=[{'value':x['task_id'],'label':f"{x['description']} · {x['child']} · #{x['task_id']}"} for x in await svc.transferable_tasks()]
+                    rows=[{'value':x['task_id'],'label':f"{x['description']} · {x['child']} · {x['day']} {x['clock']}"} for x in await svc.transferable_tasks()]
         elif field=='event_id':
             ids=await self.child_ids(svc)
             q=select(Event).where(Event.family_id==svc.f.id,Event.cancelled.is_(False),Event.starts_at>now(),or_(and_(Event.calendar=='family',Event.child_id.is_(None)),and_(Event.calendar=='school',Event.child_id.in_(ids))))
             if name=='reassign_calendar_event': q=q.where(Event.calendar=='school',Event.creator_id==svc.u.id)
             data=(await svc.s.scalars(q.order_by(Event.starts_at,Event.id).limit(101))).all()
             from zoneinfo import ZoneInfo
-            rows=[{'value':e.id,'label':f'{e.title} · {e.starts_at.astimezone(ZoneInfo(svc.f.timezone)):%d.%m %H:%M} · #{e.id}'} for e in data]
+            rows=[{'value':e.id,'label':f'{e.title} · {e.starts_at.astimezone(ZoneInfo(svc.f.timezone)):%d.%m %H:%M}'} for e in data]
             if name=='reassign_calendar_event':
                 names={await svc.target(c['id']):c['label'] for c in await svc.children()}
                 rows=[{**r,'label':r['label']+' · '+names.get(e.child_id,'Школьник')} for r,e in zip(rows,data)]
         elif field=='item_id':
-            rows=[{'value':x['id'],'label':f'{x["title"]} · #{x["id"]}'} for x in await svc.shopping()]
+            rows=[{'value':x['id'],'label':f'{x["title"]}'+(f' · {x["author"]}' if x.get('author') else '')+(' · куплено' if x.get('purchased') else '')} for x in await svc.shopping()]
         elif field=='rule_id':
-            rows=[{'value':x['id'],'label':f'{x["title"]} · {x["time"]} · #{x["id"]}'} for x in await svc.reminders()]
+            rows=[{'value':x['id'],'label':f'{x["title"]} · {x["time"]}'} for x in await svc.reminders()]
         elif field=='homework_id':
             from app.domain.workflows import homework_options
             diary=getattr(self.registry,'diary',None)
@@ -148,16 +148,16 @@ class Flows:
             if name=='save_diary_lesson': q=q.where(DiaryEntry.kind=='lesson')
             if name=='save_diary_homework': q=q.where(DiaryEntry.kind=='homework')
             data=(await svc.s.scalars(q.order_by(DiaryEntry.day.desc(),DiaryEntry.id).limit(101))).all()
-            rows=[{'value':e.id,'label':f'{e.subject} · {e.day} · {e.kind} · #{e.id}'} for e in data]
+            rows=[{'value':e.id,'label':f'{e.subject} · {e.day} · {"урок" if e.kind=="lesson" else "домашнее задание"}'} for e in data]
             if name=='reassign_diary_entry':
                 names={await svc.target(c['id']):c['label'] for c in await svc.children()}
                 rows=[{**r,'label':r['label']+' · '+names.get(e.child_id,'Школьник')+' · '+(e.content or e.clock or '')[:100]} for r,e in zip(rows,data)]
         elif field=='session_id':
             data=(await svc.s.scalars(select(HomeworkSession).where(HomeworkSession.child_id==svc.u.id,HomeworkSession.status.in_(('CREATED','EXPLAINING','QUESTIONING','EVALUATING'))).order_by(HomeworkSession.id.desc()).limit(101))).all()
-            rows=[{'value':x.id,'label':f'{x.topic} · #{x.id}'} for x in data]
+            rows=[{'value':x.id,'label':f'{x.topic} · {x.created_at:%d.%m %H:%M}'} for x in data]
         elif field=='change_id':
             data=(await svc.s.execute(select(EventChange,Event).join(Event).where(Event.family_id==svc.f.id,Event.creator_id==svc.u.id,EventChange.status=='pending',EventChange.expires_at>now()).order_by(EventChange.id).limit(101))).all()
-            rows=[{'value':c.id,'label':f'{e.title} · запрос #{c.id}'} for c,e in data]
+            rows=[{'value':c.id,'label':f'{e.title} · {"перенос" if c.action=="move" else "отмена"}'} for c,e in data]
         else: return [],False
         if query:
             filtered=[x for x in rows if query.casefold() in x['label'].casefold()]
@@ -204,7 +204,11 @@ class Flows:
         if name in ('cancel_task_series','change_recurrence'):
             svc.parent(); t=await svc.s.get(Task,args['task_id'],with_for_update=True); require(t and t.family_id==svc.f.id and t.active,'Серия не найдена.','not_found')
             await svc.linked_child(t.child_id)
-            message=f'Отменить всю серию «{t.description}»?' if name=='cancel_task_series' else f'Изменить повторение «{t.description}» на {args["recurrence"]}, дни {args.get("weekdays") or []} (0=понедельник)?'
+            repeat={'daily':'ежедневно','weekly':'еженедельно','weekdays':'по дням недели'}
+            days=('понедельник','вторник','среда','четверг','пятница','суббота','воскресенье')
+            detail=repeat.get(args.get('recurrence'),'')
+            if args.get('weekdays'): detail+=': '+', '.join(days[i] for i in args['weekdays'])
+            message=f'Отменить всю серию «{t.description}»?' if name=='cancel_task_series' else f'Изменить повторение «{t.description}»: {detail}?'
             return stable_id(t.id,t.description,t.recurrence,t.weekdays,t.start_date.isoformat(),t.local_time,t.active),message
         if name=='change_shopping_item':
             await svc.lock_shopping()

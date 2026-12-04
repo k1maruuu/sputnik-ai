@@ -359,6 +359,15 @@ class Agent:
         if any(n in ('shopping_batch', 'add_shopping_items', 'add_to_shopping_list', 'change_shopping_item') for n, _ in writes):
             # Pre-mutation shopping snapshots are not current state.
             reads = [(n, d) for n, d in reads if n != 'get_shopping_list']
+        task_changes={'create_task','create_task_after_school','mark_task_done','confirm_task','return_task','skip_occurrence','cancel_task_series','change_recurrence','reassign_task'}
+        calendar_changes={'create_calendar_event','change_calendar_event','reassign_calendar_event','save_diary_lesson','save_diary_homework','delete_diary_entry','reassign_diary_entry'}
+        if any(n in task_changes for n,_ in writes):
+            reads=[(n,d) for n,d in reads if n not in ('get_tasks','get_tasks_for_review','get_transferable_tasks')]
+        if any(n in calendar_changes for n,_ in writes):
+            reads=[(n,d) for n,d in reads if n not in ('get_calendar_events','get_diary_schedule','get_homework')]
+        if writes:
+            # Member lists are usually lookups used to address a write, not additional answers.
+            reads=[(n,d) for n,d in reads if n not in ('get_children','get_parents','get_family_members')]
         def unique(entries):
             return list({json.dumps([n,d],ensure_ascii=False,sort_keys=True,default=str):(n,d) for n,d in entries}.values())
         status = 'waiting' if waiting else 'partial' if partial else 'completed'
@@ -376,10 +385,8 @@ class Agent:
                 notes = (notes + '\n\nНезавершённая просьба сохранена. Напишите «Продолжить».').strip()
             return receipt_answer(unique(reads + writes), notes), status
         if writes:
-            # Ordinary successful writes may have a useful natural-language answer or follow-up.
-            # The separate receipt is generated from actual tool results, not the model's claims.
-            receipt = receipt_answer(unique(writes))
-            if answer == receipt or answer.casefold().rstrip('.!') in ('готово', 'выполнено', 'ок', 'хорошо'):
-                return receipt, status
-            return answer + '\n\nПодтверждено сервером:\n' + receipt, status
+            # The single user-facing summary is based on actual committed results.
+            # Do not append a second technical receipt or repeat speculative model prose.
+            notes = 'Просьба сохранена; новых действий не подтверждено.' if still_pending else ''
+            return receipt_answer(unique(reads + writes), notes), status
         return answer, status

@@ -3,7 +3,6 @@ import hashlib
 import json
 import re
 
-from aiogram.types import ReplyKeyboardRemove
 from aiogram.utils.formatting import Bold, Text
 
 from app.bot import views
@@ -85,11 +84,12 @@ class Onboarding:
 
     async def ask(self, m, step, prompt, **fields):
         await self.redis.set(prompt_key(m), json.dumps({'step': step, **fields}, ensure_ascii=False), ex=900)
-        await m.answer(prompt + '\n\nЧтобы выйти, напишите «отмена».', reply_markup=ReplyKeyboardRemove())
+        await m.answer(prompt + '\n\nЧтобы выйти, напишите «отмена».')
 
     async def finished(self, m, name, role, created=False):
         if self.redis is not None:
             await self.redis.delete(prompt_key(m))
+        await views.sync_commands(m, role, getattr(self.settings, 'demo_mode', False))
         title = 'Семья создана' if created else 'Вы в семье'
         hint = ('Нажмите «Пригласить школьника», чтобы подключить ребёнка. '
                 'А пока можно написать «Добавь хлеб в покупки».'
