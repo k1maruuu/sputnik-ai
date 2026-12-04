@@ -15,7 +15,7 @@ def flow_keyboard(row):
         buttons=[[_button('✓ Подтвердить',prefix+'confirm'),_button('✕ Отклонить',prefix+'reject')]]
     else:
         buttons=[[_button(c['label'],prefix+str(i))] for i,c in enumerate(row.payload.get('choices',[]))]
-        if not buttons: return None
+        buttons.append([_button('Отложить',prefix+'pause'),_button('Отменить',prefix+'cancel')])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -39,7 +39,7 @@ def approval_keyboard(change_id):
 
 def parse_flow_callback(data):
     import re
-    match=re.fullmatch(r'f:([0-9a-f]{32}):(\d{1,10}):(confirm|reject|resume|[0-4])',data or '')
+    match=re.fullmatch(r'f:([0-9a-f]{32}):(\d{1,10}):(confirm|reject|resume|pause|cancel|[0-4])',data or '')
     if not match: raise ValueError('bad callback')
     return match[1],int(match[2]),match[3]
 

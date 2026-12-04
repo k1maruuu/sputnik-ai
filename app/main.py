@@ -13,10 +13,13 @@ from app.integrations.rag import Rag
 from app.integrations.diary import PostgresDiaryProvider
 from app.domain.tutor import Tutor
 from app.agent.tools import Registry
+from app.agent.mcp import configure_mcp
 from app.agent.graph import Agent
 from app.agent.operations import purge_journal
 from app.agent.state import purge_flows
 from app.bot.handlers import build_router
+from app.bot.history import outgoing_history
+from app.agent.history import purge_history
 from app.scheduler import tick, purge_notifications
 from app.api import create_api
 from app import observability as obs
@@ -24,6 +27,7 @@ from app import observability as obs
 
 async def main():
     obs.configure_logging()
+    configure_mcp()  # Fail at startup if the required MCP SDK is missing.
     settings = Settings()
     if not settings.bot_token.get_secret_value() or not settings.team_key.get_secret_value():
         raise SystemExit('Set BOT_TOKEN and TEAM_KEY in .env')
@@ -36,6 +40,7 @@ async def main():
     registry = Registry(PostgresDiaryProvider, Tutor(llm, rag), settings)
     agent = Agent(llm, registry, sessions)
     bot = Bot(settings.bot_token.get_secret_value())
+    bot.session.middleware(outgoing_history(sessions, settings))
     dp = Dispatcher()
     drain = obs.Drain()
 
@@ -69,6 +74,7 @@ async def main():
 
     # The first tick restores missed occurrences and pending notifications from PostgreSQL.
     add_job(tick, 'notifications', [sessions, bot, settings.task_recovery_days, settings.notification_max_attempts], seconds=15, immediate=True)
+    add_job(purge_history, 'purge_history', [sessions, settings.chat_history_days], hours=1)
     add_job(purge_journal, 'purge_journal', [sessions, settings.operation_retention_days], hours=1)
     add_job(purge_flows, 'purge_flows', [sessions, settings.flow_retention_days], minutes=1, immediate=True)
     add_job(purge_notifications, 'purge_notifications', [sessions, settings.notification_retention_days], hours=1)
@@ -88,6 +94,10 @@ async def main():
             pass  # Docker uses Linux; Ctrl-C cancels asyncio.run on Windows.
     try:
         await asyncio.wait_for(bot.delete_webhook(drop_pending_updates=False), 15)
+        try:
+            await asyncio.wait_for(bot.delete_my_commands(),5)
+        except Exception:
+            obs.event('service.menu_update_failed')
         if stop.is_set(): return
         scheduler.start()
         api_task = asyncio.create_task(server.serve())

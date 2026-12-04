@@ -71,6 +71,12 @@ async def valid_notification(s,n):
         if recipient.id!=child.id and (recipient.role!='parent' or not await s.get(ParentChildLink,(recipient.id,child.id))):
             return False,None
     parts=(n.dedupe_key or '').split(':'); kind=parts[0]
+    if kind=='family-message':
+        sender=await s.get(User,int(parts[1])); recipient=await s.get(User,n.recipient_id)
+        if not sender or not recipient or sender.family_id!=recipient.family_id or sender.role==recipient.role:
+            return False,None
+        parent,child=(sender,recipient) if sender.role=='parent' else (recipient,sender)
+        return bool(await s.get(ParentChildLink,(parent.id,child.id))),None
     if kind=='task':
         first=await s.get(TaskOccurrence,int(parts[1]))
         task=await s.get(Task,first.task_id,with_for_update=True,populate_existing=True) if first else None

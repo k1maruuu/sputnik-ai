@@ -27,38 +27,7 @@ async def seed(sessions):
 async def service(s,uid):
     u=await s.get(User,uid); return Services(s,u,await s.get(Family,u.family_id))
 
-async def resume(sessions,uid,text,action=None):
-    journal=Journal(sessions); flows=Flows(sessions,Settings(_env_file=None),Registry(None,None),journal)
-    async with sessions() as s: svc=await service(s,uid); u=svc.u
-    rid=stable_id(uid,u.family_id,secrets.token_hex(12)); await journal.start(rid,u)
-    async with sessions.begin() as s: return await flows.intercept(await service(s,uid),text,rid,action)
 
-async def test_resume_after_recreating_controller_and_concurrent_confirmation():
-    engine=create_async_engine(os.environ['TEST_DATABASE_URL']); sessions=async_sessionmaker(engine,expire_on_commit=False)
-    try:
-        pid,cid,_,_=await seed(sessions)
-        flows=Flows(sessions,Settings(_env_file=None),Registry(None,None),Journal(sessions))
-        async with sessions.begin() as s:
-            svc=await service(s,pid)
-            result,_=await flows.prepare(svc,'create_task',{'description':'stage2 synthetic task'})
-            flow_id=result['flow_id']; assert result['flow_status']=='clarification_required'
-        assert (await resume(sessions,pid,'завтра в 17:00'))['final_status']=='waiting'
-        async with sessions() as s:
-            row=await s.get(DialogFlow,flow_id); assert row.payload['field']=='child_id'; assert row.payload['args']['clock']=='17:00'
-            child_public=(await s.get(User,cid)).public_id
-            choice=next(i for i,c in enumerate(row.payload['choices']) if c['value']==child_public)
-            action=(row.id,row.revision,str(choice))
-        result=await resume(sessions,pid,'',action); assert result['final_status']=='completed'
-        async with sessions.begin() as s:
-            row=await s.get(DialogFlow,flow_id); assert row.status==COMPLETED and not row.active
-            task=await s.scalar(select(Task).where(Task.child_id==cid,Task.description=='stage2 synthetic task'))
-            assert task and task.active
-            svc=await service(s,pid); pending,_=await flows.prepare(svc,'cancel_task_series',{'task_id':task.id}); tid=task.id
-            row=await s.get(DialogFlow,pending['flow_id']); confirm=(row.id,row.revision,'confirm')
-        results=await asyncio.gather(resume(sessions,pid,'',confirm),resume(sessions,pid,'',confirm))
-        assert sorted(x['final_status'] for x in results)==['completed','failed']
-        async with sessions() as s: assert not (await s.get(Task,tid)).active
-    finally: await engine.dispose()
 
 async def test_parent_approval_stale_and_duplicate_with_notifications():
     engine=create_async_engine(os.environ['TEST_DATABASE_URL']); sessions=async_sessionmaker(engine,expire_on_commit=False)
@@ -87,4 +56,71 @@ async def test_parent_approval_stale_and_duplicate_with_notifications():
         async with sessions.begin() as s:
             result=await (await service(s,pid)).approve(stale,True); assert result['status']=='stale'
             row=await s.scalar(select(DialogFlow).where(DialogFlow.event_change_id==stale)); assert row.status==FAILED
+    finally: await engine.dispose()
+
+
+async def test_mcp_batch_confirmation_replay_and_snapshot():
+    from app.agent.mcp import ToolServer, MCPClient
+    engine=create_async_engine(os.environ['TEST_DATABASE_URL']); sessions=async_sessionmaker(engine,expire_on_commit=False)
+    settings=Settings(_env_file=None); journal=Journal(sessions); registry=Registry(None,None,settings)
+    try:
+        pid,cid,_,_=await seed(sessions)
+        async with sessions.begin() as s:
+            svc=await service(s,pid); user=svc.u; fid=svc.f.id
+            await svc.add_items(['Хлеб','Молоко'])
+        async def server(actor=user):
+            rid=stable_id(actor.id,actor.family_id,secrets.token_hex(12)); await journal.start(rid,actor)
+            result=ToolServer(sessions,registry,journal,settings,actor,actor.family_id,rid)
+            result.goal='Очисти покупки'; return result
+        first=await server()
+        async with MCPClient(first) as client:
+            pending=await client.call('shopping_batch',{'action':'delete','scope':'all'})
+        assert pending['status']=='confirmation_required'
+        fid1,rev=pending['data']['id'],pending['data']['revision']
+        async with sessions.begin() as s:
+            svc=await service(s,pid); assert len(await svc.shopping())==2; await svc.add_item('Яйца')
+        with pytest.raises(DomainError): await (await server()).confirm(fid1,rev,True)
+        second=await server(); pending=await second.execute('shopping_batch',{'action':'delete','scope':'all'})
+        ident,rev=pending['data']['id'],pending['data']['revision']
+        async with sessions() as s: child=await s.get(User,cid)
+        with pytest.raises(DomainError): await (await server(child)).confirm(ident,rev,True)
+        a,b=await server(),await server()
+        results=await asyncio.gather(a.confirm(ident,rev,True),b.confirm(ident,rev,True),return_exceptions=True)
+        assert sum(isinstance(x,DomainError) for x in results)==1
+        async with sessions() as s: assert await (await service(s,pid)).shopping()==[]
+    finally: await engine.dispose()
+
+
+async def resume(sessions,uid,text,action=None):
+    journal=Journal(sessions); flows=Flows(sessions,Settings(_env_file=None),Registry(None,None),journal)
+    async with sessions() as s: svc=await service(s,uid); u=svc.u
+    rid=stable_id(uid,u.family_id,secrets.token_hex(12)); await journal.start(rid,u)
+    async with sessions.begin() as s: return await flows.intercept(await service(s,uid),text,rid,action)
+
+
+async def test_resume_after_recreating_controller_and_concurrent_confirmation():
+    engine=create_async_engine(os.environ['TEST_DATABASE_URL']); sessions=async_sessionmaker(engine,expire_on_commit=False)
+    try:
+        pid,cid,_,_=await seed(sessions)
+        flows=Flows(sessions,Settings(_env_file=None),Registry(None,None),Journal(sessions))
+        async with sessions.begin() as s:
+            svc=await service(s,pid)
+            result,_=await flows.prepare(svc,'create_task',{'description':'stage2 synthetic task'})
+            flow_id=result['flow_id']; assert result['flow_status']=='clarification_required'
+        assert (await resume(sessions,pid,'завтра в 17:00'))['final_status']=='waiting'
+        async with sessions() as s:
+            row=await s.get(DialogFlow,flow_id); assert row.payload['field']=='child_id'; assert row.payload['args']['clock']=='17:00'
+            child_public=(await s.get(User,cid)).public_id
+            choice=next(i for i,c in enumerate(row.payload['choices']) if c['value']==child_public)
+            action=(row.id,row.revision,str(choice))
+        result=await resume(sessions,pid,'',action); assert result['final_status']=='completed'
+        async with sessions.begin() as s:
+            row=await s.get(DialogFlow,flow_id); assert row.status==COMPLETED and not row.active
+            task=await s.scalar(select(Task).where(Task.child_id==cid,Task.description=='stage2 synthetic task'))
+            assert task and task.active
+            svc=await service(s,pid); pending,_=await flows.prepare(svc,'cancel_task_series',{'task_id':task.id}); tid=task.id
+            row=await s.get(DialogFlow,pending['flow_id']); confirm=(row.id,row.revision,'confirm')
+        results=await asyncio.gather(resume(sessions,pid,'',confirm),resume(sessions,pid,'',confirm))
+        assert sorted(x['final_status'] for x in results)==['completed','failed']
+        async with sessions() as s: assert not (await s.get(Task,tid)).active
     finally: await engine.dispose()

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Спутник · Мониторинг</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script src="/assets/dashboard.js" defer></script>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="Спутник, обзор">
+        <span class="brand-mark" aria-hidden="true">🛰️</span>
+        <span><strong>Спутник</strong><small>Панель оператора</small></span>
+      </a>
+      <nav class="navigation" aria-label="Разделы панели">
+        <button data-view="overview" aria-current="page"><span aria-hidden="true">◫</span> Обзор</button>
+        <button data-view="groups"><span aria-hidden="true">☷</span> Семьи</button>
+        <button data-view="students"><span aria-hidden="true">◎</span> Школьники</button>
+      </nav>
+      <p class="sidebar-foot">Локальная панель администратора</p>
+    </aside>
+    <main>
+      <header class="top">
+        <div><h1 id="page-title">Обзор</h1><p id="page-note">Расход GigaChat и активность семей</p></div>
+        <div class="controls">
+          <label class="select-wrap"><span class="sr-only">Период</span>
+            <select id="days"><option value="1">Сегодня</option><option value="7" selected>7 дней</option><option value="30">30 дней</option></select>
+          </label>
+          <button type="button" class="primary" id="refresh">Обновить</button>
+        </div>
+      </header>
+      <p class="feedback" id="feedback" role="status" aria-live="polite">Загрузка данных…</p>
+      <section id="overview" aria-label="Расход и активность">
+        <div class="kpis">
+          <article class="card kpi"><p>Токены в журнале</p><strong id="token-count">—</strong><small id="token-note">Измеренный расход агента</small></article>
+          <article class="card kpi"><p>Вызовы моделей</p><strong id="call-count">—</strong><small id="call-note">В выбранном периоде</small></article>
+          <article class="card kpi"><p>Сообщения агенту</p><strong id="run-count">—</strong><small id="run-note">В выбранном периоде</small></article>
+          <article class="card kpi quota"><p>Остаток квоты</p><strong id="quota-tokens">—</strong><small id="quota-note">Проверяем GigaChat…</small></article>
+        </div>
+        <div class="panels">
+          <article class="card panel chart-panel">
+            <header><h2>Расход по дням</h2><p id="chart-period">Токены по журналу агента</p></header>
+            <div class="chart-wrap"><canvas id="trend" role="img" aria-label="Токены по дням"></canvas><p class="empty" id="chart-empty" hidden>За этот период расхода нет.</p></div>
+          </article>
+          <article class="card panel">
+            <header><h2>Модели</h2><p>Доля в измеренном расходе</p></header>
+            <div class="model-list" id="models"><p class="empty">Загрузка…</p></div>
+          </article>
+        </div>
+        <article class="card panel">
+          <header><h2>Самые затратные запросы</h2><p>Время, семья и сценарий</p></header>
+          <div class="table-wrap"><table><thead><tr><th>Время</th><th>Семья</th><th>Сценарий</th><th>Статус</th><th class="numeric">Вызовы</th><th class="numeric">Токены</th></tr></thead><tbody id="largest"></tbody></table></div>
+        </article>
+      </section>
+      <section id="groups" aria-label="Семьи" hidden>
+        <article class="card panel">
+          <header><h2>Группы семей</h2><p>Выберите семью, чтобы открыть список школьников.</p></header>
+          <div class="table-wrap"><table><thead><tr><th>Семья</th><th>Тип</th><th class="numeric">Родители</th><th class="numeric">Школьники</th><th class="numeric">Сообщения агенту</th><th class="numeric">Токены</th><th>Последний запрос</th></tr></thead><tbody id="group-rows"></tbody></table></div>
+          <nav class="pagination" aria-label="Страницы семей"><button data-page="prev" disabled>Назад</button><span data-page-number>Страница 1</span><button data-page="next" disabled>Далее</button></nav>
+        </article>
+      </section>
+      <section id="students" aria-label="Школьники" hidden>
+        <article class="card panel">
+          <header class="student-header"><div><h2>Школьники</h2><p id="family-filter">Все семьи</p></div><button id="clear-family" hidden>Все семьи</button></header>
+          <div class="table-wrap"><table><thead><tr><th>Ученик</th><th>Семья</th><th>Класс</th><th class="numeric">Сообщения агенту</th><th class="numeric">Токены</th><th class="numeric">Занятия завершены</th><th>Последний запрос</th></tr></thead><tbody id="student-rows"></tbody></table></div>
+          <nav class="pagination" aria-label="Страницы школьников"><button data-page="prev" disabled>Назад</button><span data-page-number>Страница 1</span><button data-page="next" disabled>Далее</button></nav>
+        </article>
+      </section>
+      <footer id="footer">Расход по журналу агента · срок хранения по настройкам проекта</footer>
+    </main>
+  </div>
+</body>
+</html>

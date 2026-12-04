@@ -100,9 +100,6 @@ class LLM:
                 if self.quota['remainingTokens'] <= self.settings.quota_warn_tokens or self.quota['remaining'] <= self.settings.quota_warn_requests:
                     obs.event('quota.low')
             mode = self._mode()
-            if model == self.settings.tutor_model and model not in (self.settings.agent_model, self.settings.router_model):
-                if not self.settings.large_model_enabled or mode != 'normal':
-                    raise LLMError('Резервная большая модель отключена политикой квоты.')
             trace = trace_context.get()
             if trace and trace.requests >= self.settings.agent_max_llm_requests:
                 raise LLMError('Достигнут лимит запросов модели для одного действия.')
@@ -192,6 +189,8 @@ class LLM:
 
     async def chat(self, messages, model=None, tools=None, max_tokens=1500, timeout=None):
         model = model or self.settings.agent_model
+        if model != self.settings.agent_model:
+            raise LLMError('Единственная разрешенная модель генерации — AGENT_MODEL.')
         # Preserve full tool results; stop rather than silently dropping facts or IDs.
         if len(json.dumps([messages, tools], ensure_ascii=False)) > self.settings.agent_max_context_chars:
             raise LLMError('Контекст запроса слишком большой. Разделите его на несколько действий.')
@@ -208,7 +207,7 @@ class LLM:
         kwargs = {'model':model, 'messages':sanitized, 'max_tokens':max_tokens}
         if tools: kwargs.update(tools=tools, tool_choice='auto')
         data = await self._request('POST','chat/completions',json=kwargs,
-            timeout=timeout or (self.settings.tutor_timeout if model == self.settings.tutor_model else self.settings.llm_timeout))
+            timeout=timeout or self.settings.llm_timeout)
         try:
             msg = Message.model_validate(data['choices'][0]['message'])
             if not msg.content and not msg.tool_calls: raise ValueError()

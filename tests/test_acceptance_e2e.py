@@ -48,7 +48,7 @@ async def test_family_text_voice_delivery_and_restart(monkeypatch):
     llm = SimpleNamespace(
         settings=settings,
         budget_mode=AsyncMock(return_value="normal"),
-        json=AsyncMock(return_value={"groups": ["family"], "complexity": "simple", "needs_tools": True}),
+        json=AsyncMock(return_value={"allow": True, "answer": "Проверено"}),
         chat=AsyncMock(),
         transcribe=AsyncMock(return_value="Я собрал портфель"),
     )
@@ -107,7 +107,7 @@ async def test_family_text_voice_delivery_and_restart(monkeypatch):
 
     try:
         async with Bot("123456:test_token") as bot:
-            assert "Зайчик" in await send(bot, parent, text="/start")
+            assert "Спутник" in await send(bot, parent, text="/start")
             assert "Семья создана" in await send(bot, parent, text="/register_parent Анна")
             invite = await send(bot, parent, text="/invite")
             join = re.search(r"/join\s+\S+\s+6\s+<имя>", invite)

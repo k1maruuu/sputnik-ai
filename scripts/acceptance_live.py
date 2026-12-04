@@ -27,7 +27,7 @@ async def run(audio=False, min_tokens=10000):
     failed = False
     try:
         probes = []
-        for model in dict.fromkeys([settings.router_model, settings.agent_model]):
+        for model in [settings.agent_model]:
             probes.append((f"{model} tool round-trip", 2, lambda m=model: round_trip(llm, m)))
             probes.append((f"{model} clarification", 1, lambda m=model: clarification_probe(llm, m)))
 

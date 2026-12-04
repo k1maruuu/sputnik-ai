@@ -45,13 +45,10 @@ class Tutor:
         s = self.llm.settings
         mode = await self.llm.budget_mode()
         if mode=='exhausted': raise LLMError('Конкурсная квота GigaChat исчерпана.')
-        models = [s.agent_model]  # 10B is not used for educational content, even with legacy flags.
-        if s.large_model_enabled and mode == 'normal':
-            models.append(s.tutor_model)
-        for model in dict.fromkeys(models):
+        # A second attempt uses the same model, never a different chat model.
+        for model in (s.agent_model,) * (2 if mode == "normal" else 1):
             current_mode = await self.llm.budget_mode()
             if current_mode=='exhausted': raise LLMError('Конкурсная квота GigaChat исчерпана.')
-            if model == s.tutor_model and model not in (s.agent_model, s.router_model) and current_mode != 'normal': break
             try:
                 cap = min(max_tokens, 1100 if current_mode=='critical' else 1300 if current_mode in ('economy','unknown') else max_tokens)
                 value = schema.model_validate(await self.llm.json(messages, model, max_tokens=cap, timeout=s.tutor_timeout))

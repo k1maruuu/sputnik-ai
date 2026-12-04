@@ -38,6 +38,15 @@ services:
       start_period: 60s
     stop_grace_period: 150s
     restart: unless-stopped
+  admin:
+    profiles: [admin]
+    build: .
+    env_file: .env
+    depends_on:
+      db: {condition: service_healthy}
+    command: [python, -m, app.admin]
+    ports: ['127.0.0.1:8001:8001']
+    restart: unless-stopped
   backup:
     image: pgvector/pgvector:pg16
     depends_on:

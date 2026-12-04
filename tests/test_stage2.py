@@ -1,19 +1,57 @@
 """Deterministic stage-2 unit checks; PostgreSQL transactions have separate live tests."""
 from datetime import date, timedelta
+from inspect import Parameter, iscoroutinefunction, signature
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pydantic import ValidationError
 from app.agent.clarification import parse_slot,missing_slot
 from app.agent.schemas import result_contract
-from app.agent.tools import TOOLS,Registry
+from app.agent.tools import TOOLS, HUMAN_ONLY, READ_ONLY, Registry
+from app.agent.router import SCENARIOS
 from app.agent.state import Flows,CLARIFICATION_REQUIRED,CONFIRMATION_REQUIRED,COMPLETED,FAILED,CANCELLED,EXPIRED,destructive,prompt
 from app.agent.prompts import agent_prompt
 from app.domain.models import now
 from app.domain.services import Services,DomainError
+from app.domain import workflows
+from app.domain.tutor import Tutor
+from app.integrations.weather import weather
 from app.config import Settings
 
 TODAY=date(2026,12,1)
+
+
+def test_tool_registry_covers_handlers_schemas_and_roles():
+    registry = Registry(None, None)
+    declared = {role:{definition['function']['name'] for definition in registry.definitions(role)}
+                for role in ('parent','child')}
+    for role, names in declared.items():
+        assert names == {name for name, tool in TOOLS.items()
+                         if role in tool.roles and tool.group != 'control' and name not in HUMAN_ONLY}
+    assert READ_ONLY <= TOOLS.keys()
+    for group, name in SCENARIOS.values():
+        assert TOOLS[name].group == group and any(name in names for names in declared.values())
+
+    for name, tool in TOOLS.items():
+        if tool.group == 'control':
+            assert name == 'request_clarification'
+            continue
+        fields = set(tool.schema.model_fields)
+        if tool.method == 'weather':
+            handler, injected = weather, {'city'}
+        elif tool.method in ('school_plan','task_after_school','prepare_lesson'):
+            handler, injected = getattr(workflows, tool.method), {'svc','tutor'}
+        elif tool.method in ('books','history','context'):
+            continue  # Registry supplies the actor-bound DB/RAG context.
+        elif tool.group == 'tutor':
+            handler, injected = getattr(Tutor, tool.method), {'self','svc'}
+        else:
+            handler, injected = getattr(Services, tool.method), {'self','settings'}
+        assert iscoroutinefunction(handler), name
+        params = signature(handler).parameters
+        required = {key for key, param in params.items() if param.default is Parameter.empty} - injected
+        assert required <= fields <= (params.keys() - injected), name
+
 
 @pytest.mark.parametrize('name,args,field',[
     ('create_task',{'description':'Тест'},'day'),
@@ -138,7 +176,8 @@ async def test_resume_slot_executes_only_saved_tool_without_llm():
     assert second['final_status']=='completed' and row.status==COMPLETED and not row.active
     assert r.execute.await_args.args[1]=='create_task'
     assert r.execute.await_args.args[2]['clock']=='17:00' and r.execute.await_args.args[2]['child_id']=='child1'
-    assert await flows.intercept(svc,'', 'rid3',action=(row.id,1,'0'))=={'message':'Кнопка устарела. /resume — доступные сценарии.','final_status':'failed'}
+    stale=await flows.intercept(svc,'', 'rid3',action=(row.id,1,'0'))
+    assert stale['final_status']=='failed' and 'Кнопка устарела' in stale['message']
     assert r.execute.await_count==1
 
 

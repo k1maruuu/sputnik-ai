@@ -3,8 +3,6 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from app.agent.budget import compact_history, quota_mode, response_limit, history_limit
-from app.agent.orchestrator import choose_model
-from app.agent.router import Route
 from app.config import Settings
 from app.domain.services import DomainError
 from app.domain.tutor import Tutor, Lesson, Evaluation
@@ -31,13 +29,6 @@ def test_absolute_thresholds_and_context_limits():
     assert compact_history([{'role':'user','content':'long text'},{'role':'assistant','content':'OK'}],2)==[]
 
 
-def test_simple_tutor_controller_always_uses_medium():
-    route=Route(groups=['tutor'],needs_tools=True,complexity='simple')
-    for tools,tutor in [(False,True),(True,False),(False,False)]:
-        s=settings(router_tools_verified=tools,tutor_small_verified=tutor)
-        assert choose_model(s,route)==s.agent_model
-    s=settings(router_tools_verified=True,tutor_small_verified=True)
-    assert choose_model(s,route)==s.agent_model
 
 
 def fake_tutor(mode='normal',**config):
@@ -59,7 +50,7 @@ async def test_medium_then_large_on_invalid_schema_even_with_legacy_small_flag()
     tutor,llm=fake_tutor(tutor_small_verified=True)
     llm.json.side_effect=[{'bad':1},VALID]
     await tutor.structured([],Lesson,lambda x:len(x.questions)==2,small=True)
-    assert [c.args[1] for c in llm.json.await_args_list]==[llm.settings.agent_model,llm.settings.tutor_model]
+    assert [c.args[1] for c in llm.json.await_args_list]==[llm.settings.agent_model,llm.settings.agent_model]
 
 
 async def test_large_only_after_medium_failure_and_normal_quota():
@@ -67,7 +58,7 @@ async def test_large_only_after_medium_failure_and_normal_quota():
     llm.json.side_effect=[{'points':[3],'feedback':'invalid'}, {'points':[2],'feedback':'ok'}]
     result=await tutor.structured([],Evaluation,lambda x:x.points==[2])
     assert result.points==[2]
-    assert [c.args[1] for c in llm.json.await_args_list]==[llm.settings.agent_model,llm.settings.tutor_model]
+    assert [c.args[1] for c in llm.json.await_args_list]==[llm.settings.agent_model,llm.settings.agent_model]
 
 
 @pytest.mark.parametrize('mode',['economy','critical','unknown'])
@@ -94,8 +85,8 @@ async def test_large_transport_guard_and_attempt_budget():
     llm=LLM(settings(agent_max_llm_requests=3),transport=httpx.MockTransport(respond))
     trace=UsageTrace(); token=trace_context.set(trace)
     try:
-        with pytest.raises(LLMError,match='политикой квоты'): await llm.chat([],model=llm.settings.tutor_model)
-        assert paths==['/v1/usage']
+        with pytest.raises(LLMError,match='Единственная'): await llm.chat([],model=llm.settings.tutor_model)
+        assert paths==[]
         for _ in range(3): await llm.chat([])
         with pytest.raises(LLMError,match='лимит запросов модели'): await llm.chat([])
         assert paths.count('/v1/chat/completions')==3 and trace.modes==['critical']
@@ -114,7 +105,7 @@ async def test_stale_normal_quota_cannot_enable_large():
         assert await llm.budget_mode()=='normal'
         await llm.usage(force=True)
         assert await llm.budget_mode()=='unknown'
-        with pytest.raises(LLMError,match='политикой квоты'): await llm.chat([],model=llm.settings.tutor_model)
+        with pytest.raises(LLMError,match='Единственная'): await llm.chat([],model=llm.settings.tutor_model)
         assert count==2
     finally: await llm.client.aclose()
 
@@ -142,9 +133,8 @@ async def test_per_model_usage_and_output_clamp():
     llm=LLM(settings(),transport=httpx.MockTransport(respond))
     trace=UsageTrace(); token=trace_context.set(trace)
     try:
-        await llm.chat([],model=llm.settings.router_model,max_tokens=100)
+        await llm.chat([],model=llm.settings.agent_model,max_tokens=100)
         await llm.chat([],model=llm.settings.agent_model,max_tokens=100)
         assert [x['max_tokens'] for x in payloads]==[90,80]
-        assert trace.by_model[llm.settings.router_model]=={'requests':1,'tokens':10,'unknown_usage':0}
-        assert trace.by_model[llm.settings.agent_model]=={'requests':1,'tokens':10,'unknown_usage':0}
+        assert trace.by_model=={llm.settings.agent_model:{'requests':2,'tokens':20,'unknown_usage':0}}
     finally: trace_context.reset(token); await llm.client.aclose()

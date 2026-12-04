@@ -28,7 +28,7 @@ QUOTA_AGE = Gauge('zaychik_quota_observed_timestamp_seconds', 'Unix timestamp of
 QUOTA_TOKENS.set(float('nan')); QUOTA_REQUESTS.set(float('nan')); QUOTA_AGE.set(float('nan'))
 
 log = logging.getLogger('app.observability')
-_EVENTS = frozenset('agent.started agent.clarification_required agent.confirmation_required agent.completed agent.failed llm.request llm.response llm.failed tool.selected tool.validated tool.executed tool.failed notification.sent notification.failed notification.cancelled scheduler.started scheduler.completed scheduler.failed service.started service.stopping service.stopped service.failed quota.unavailable quota.invalid_response quota.low llm.retry'.split())
+_EVENTS = frozenset('history.failed agent.started agent.clarification_required agent.confirmation_required agent.completed agent.failed llm.request llm.response llm.failed tool.selected tool.validated tool.executed tool.failed notification.sent notification.failed notification.cancelled scheduler.started scheduler.completed scheduler.failed service.started service.stopping service.stopped service.failed quota.unavailable quota.invalid_response quota.low llm.retry'.split())
 _FIELDS = frozenset('request_id model endpoint status duration_ms tokens_used attempt tool component job'.split())
 
 
