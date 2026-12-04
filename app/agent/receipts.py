@@ -1,10 +1,9 @@
 """Factual presentation of committed results."""
-import json
 from datetime import date, datetime
 
 REPEATS = {'once':'разово','daily':'каждый день','weekly':'каждую неделю','weekdays':'по выбранным дням'}
 
-LABELS = {'create_task_after_school':'Поручение после уроков создано','set_morning_summary':'Утренняя сводка настроена','prepare_diary_lesson':'Учебная сессия создана','add_shopping_items':'Покупки добавлены','save_diary_lesson':'Урок сохранен','save_diary_homework':'Домашнее задание сохранено','delete_diary_entry':'Запись дневника удалена','get_pending_calendar_changes':'Ожидающие согласования','set_event_reminder':'Напоминание события изменено','edit_reminder':'Напоминание изменено','create_task':'Поручение создано', 'create_calendar_event':'Событие создано',
+LABELS = {'return_task':'Поручение возвращено на доработку','get_tasks_for_review':'Поручения на проверке','get_notifications':'Уведомления','get_books':'Учебники','create_task_after_school':'Поручение после уроков создано','set_morning_summary':'Утренняя сводка настроена','prepare_diary_lesson':'Учебная сессия создана','add_shopping_items':'Покупки добавлены','save_diary_lesson':'Урок сохранен','save_diary_homework':'Домашнее задание сохранено','delete_diary_entry':'Запись дневника удалена','get_pending_calendar_changes':'Ожидающие согласования','set_event_reminder':'Напоминание события изменено','edit_reminder':'Напоминание изменено','create_task':'Поручение создано', 'create_calendar_event':'Событие создано',
     'set_reminder':'Напоминание запланировано', 'set_recurring_reminder':'Регулярное напоминание создано',
     'add_to_shopping_list':'Покупка добавлена', 'mark_task_done':'Поручение отмечено',
     'comment_task':'Комментарий сохранен, уведомление в очереди','confirm_task':'Подтверждение поручения', 'change_calendar_event':'Изменение события',
@@ -38,29 +37,35 @@ def render(name, data):
         return f"Сообщение для {data['recipient']}: {label}."
     if name == 'shopping_batch' and isinstance(data, dict):
         label = {'buy': 'Отмечено купленными', 'unbuy': 'Отмечено некупленными', 'delete': 'Удалено'}[data['action']]
-        return f"{label}: {data['affected_count']} позиций. В списке осталось {data['remaining_count']}."
+        text = f"{label}: {data['affected_count']} позиций."
+        if 'unpurchased_count' in data:
+            count = data['unpurchased_count']
+            text += f' Осталось купить: {count}.' if count else ' Больше ничего покупать не нужно.'
+        return text
     if name.startswith('study_') and isinstance(data, dict):
         if data.get('status') == 'QUESTIONING':
-            return f"Учёба #{data['session_id']} · вопрос {data['number']}/{data['total']}\n{data['question']}"
+            return f"Вопрос {data['number']} из {data['total']}\n{data['question']}\n[[study:question:{data['session_id']}:{data['number']}]]"
         if data.get('status') == 'EVALUATING':
             return 'Ответы сохранены. Можно проверить результаты.'
         if data.get('status') == 'CANCELLED':
             return 'Учебная сессия отменена.'
         if data.get('explanation'):
-            return data['explanation']
+            return data['explanation']+f'\n[[study:ready:{data["session_id"]}]]'
+        if data.get('status')=='COMPLETED' and isinstance(data.get('result'),dict):
+            data=data['result']
         if 'score' in data:
             return f"Результат: {data['score']}/{data['max_score']}.\n{data.get('feedback','')}"
-    label=LABELS.get(name,name)
+    label=LABELS.get(name,'Результат получен')
     if name == 'dialog_action' and isinstance(data,dict) and data.get('flow_id') and not data.get('message'):
         return 'Операция ожидает подтверждения.'
     if isinstance(data,dict) and (data.get('flow_status') or name=='dialog_action'):
         return data.get('message','Ожидается ответ пользователя.')
     if isinstance(data,dict) and 'error' in data: return 'Не выполнено или не подтверждено: '+data['error']
     if isinstance(data,dict) and 'pending_approval' in data:
-        return f'Запрос на согласование №{data["pending_approval"]} создан. Само событие пока не изменено.'
+        return 'Запрос на согласование'+(f' события «{data["title"]}»' if data.get('title') else '')+' отправлен на рассмотрение. Само событие пока не изменено.'
     if name=='approve_calendar_change' and isinstance(data,dict):
         labels={'approved':'согласован','rejected':'отклонен','expired':'истек','stale':'устарел'}
-        return f'Запрос №{data.get("id")}: {labels.get(data.get("status"),data.get("status"))}.'
+        return f'Запрос {labels.get(data.get("status"),"обработан")}.'
     if name in ('reassign_calendar_event','reassign_diary_entry') and isinstance(data,dict) and data.get('to_child'):
         return f"✅ «{data['description']}» ({data['day']}) перенесено: {data['from_child']} → {data['to_child']}."
     if name=='reassign_task' and isinstance(data,dict) and data.get('to_child'):
@@ -83,7 +88,7 @@ def render(name, data):
     if name=='create_task' and isinstance(data,dict) and data.get('description'):
         return f'✅ Поручение создано. «{data["description"]}»'
     if name=='set_reminder' and isinstance(data,dict) and data.get('scheduled'):
-        return f'⏰ Напоминание запланировано\n{datetime.fromisoformat(data["scheduled"]):%d.%m в %H:%M}.'
+        return f'⏰ Напоминание запланировано'+(f' «{data["title"]}»' if data.get('title') else '')+f' на {datetime.fromisoformat(data["scheduled"]):%d.%m в %H:%M}.'
     if name in ('set_recurring_reminder','edit_reminder','set_morning_summary') and isinstance(data,dict) and data.get('title'):
         schedule=REPEATS.get(data.get('recurrence'))
         if data.get('time'):
@@ -91,11 +96,12 @@ def render(name, data):
         return f'⏰ {label}\n«{data["title"]}»'+(f' · {schedule}' if schedule else '')
     if name=='create_calendar_event' and isinstance(data,dict) and data.get('time'):
         return f'📅 Событие добавлено\n«{data["title"]}» · {datetime.fromisoformat(data["time"]):%d.%m в %H:%M}'
-    if name in ('mark_task_done','confirm_task','skip_occurrence','comment_task') and isinstance(data,dict):
+    if name in ('mark_task_done','confirm_task','skip_occurrence','comment_task','return_task') and isinstance(data,dict):
         return {'mark_task_done':'✅ Отметил поручение выполненным.',
                 'confirm_task':'✅ Подтвердил выполнение поручения.',
                 'skip_occurrence':'Поручение пропущено на выбранный день.',
-                'comment_task':'Комментарий сохранён. Уведомление в очереди.'}[name]
+                'return_task':'Поручение возвращено на доработку.',
+                'comment_task':'Комментарий сохранён. Уведомление в очереди.'}[name]+(f' «{data["description"]}»' if data.get('description') else '')
     if name=='set_city' and isinstance(data,dict) and data.get('city'):
         return f'🌤 Город семьи обновлён. Показываю прогноз для города «{data["city"]}».'
     if name in ('cancel_task_series','cancel_recurring_reminder','delete_diary_entry') and isinstance(data,dict):
@@ -135,16 +141,12 @@ def render(name, data):
         return f"Обращение сохранено: {data['label']}."
     if name=='get_children' and isinstance(data,list):
         return 'Школьники:\n'+'\n'.join('• '+x['label']+(f" — {x['grade']} класс" if x.get('grade') else '') for x in data) if data else 'Нет подключённых школьников.'
-    if name=='get_tasks' and isinstance(data,list):
+    if name in ('get_tasks','get_tasks_for_review') and isinstance(data,list):
         if not data: return 'Нет активных поручений.'
         return 'Поручения:\n'+'\n'.join('• '+(x.get('description') or 'Поручение')+(f" — от: {x['author']}" if x.get('author') else '')+(f"; до {x['due']}" if x.get('due') else '') for x in data)
     if name=='get_shopping_list' and isinstance(data,list):
-        if not data: return 'Список покупок пуст.'
-        groups=[]
-        for purchased,title in ((False,'Нужно купить'),(True,'Уже куплено')):
-            items=[x['title']+(f" (добавил(а): {x['author']})" if x.get('author') else '') for x in data if x['purchased']==purchased]
-            if items: groups.append(title+':\n'+'\n'.join('• '+x for x in items))
-        return '\n\n'.join(groups)
+        items = [x['title'] for x in data if not x['purchased']]
+        return 'Нужно купить:\n'+'\n'.join('• '+x for x in items) if items else 'Список покупок пуст.'
     if name=='get_weather' and isinstance(data,dict):
         temp=' … '.join(f'{v:+g}' for v in (data.get('min_c'),data.get('max_c')) if v is not None)
         lines=[f'Погода в городе {data["city"]} на {data["date"]}: '+(temp+' °C' if temp else 'температура недоступна')]
@@ -163,23 +165,55 @@ def render(name, data):
     if name=='get_pending_questions' and isinstance(data,dict):
         rows=data.get('sessions',[])
         return '📚 Мои занятия\n'+'\n'.join(
-            f"• №{x['session_id']} · {x['topic']} · {x['answered']}/{x['total']} [[study:resume:{x['session_id']}]]"
+            f"• {x['topic']} · {x['answered']}/{x['total']} [[study:resume:{x['session_id']}]]"
             for x in rows
-        )+'\n\nНапиши «Продолжи занятие» и название или номер.' if rows else 'Нет незавершённых занятий. Напиши, что хочешь разобрать.'
+        )+'\n\nНапиши «Продолжи занятие» и название темы.' if rows else 'Нет незавершённых занятий. Напиши, что хочешь разобрать.'
     if name=='evaluate_control_answers' and isinstance(data,dict):
         return f'Результат: {data.get("score")}/{data.get("max_score")}\n{data.get("feedback", "")}'
-    if isinstance(data,dict):
-        fields={'description':'описание','title':'название','time':'время','scheduled':'время','id':'ID','task_id':'ID поручения','status':'статус','action':'действие','city':'город','recurrence':'повторение','active':'активно','effective_from':'с даты'}
-        return label+': '+', '.join(f'{fields.get(k,k)}: {v}' for k,v in data.items())
+    if name in ('get_calendar_events','get_diary_schedule') and isinstance(data,list):
+        return 'Расписание:\n'+'\n'.join(
+            f"• {x['time'][:16].replace('T',' ')} — {x['title']} ({'Семья' if x.get('calendar')=='family' else 'Школа'})"+
+            (f" · {x['child']}" if x.get('child') else '') for x in sorted(data,key=lambda x:x['time'])
+        ) if data else 'В расписании пока пусто.'
+    if name=='get_homework' and isinstance(data,list):
+        return 'Домашние задания:\n'+'\n'.join(f"• {x['subject']}: {x['task']}" if 'subject' in x and 'task' in x else x.get('source','Данные дневника недоступны.') for x in data) if data else 'Домашних заданий нет.'
+    if name=='get_recurring_reminders' and isinstance(data,list):
+        return 'Напоминания:\n'+'\n'.join(f"• {x['title']} — {x['day']} в {x['time']} ({REPEATS.get(x['recurrence'],'регулярно')})" for x in data) if data else 'Нет активных напоминаний.'
+    if name=='get_pending_calendar_changes' and isinstance(data,list):
+        return 'Ожидают согласования:\n'+'\n'.join(f"• {x['title']} — "+(f"перенос на {x['new_time'][:16].replace('T',' ')}" if x.get('new_time') else 'отмена') for x in data) if data else 'Нет ожидающих согласований.'
+    if name=='get_notifications' and isinstance(data,list):
+        from app.bot.views import notifications_screen
+        return '\n\n'.join(block.render()[0] for block in notifications_screen(data))
+    if name=='get_books' and isinstance(data,list):
+        statuses={'pending':'в очереди','indexing':'обрабатывается','ready':'готов','failed':'не удалось обработать'}
+        return 'Учебники:\n'+'\n'.join(f"• {x['title']} — {statuses.get(x['status'],'статус неизвестен')}" for x in data) if data else 'Учебников пока нет.'
+    if name=='change_calendar_event' and isinstance(data,dict):
+        title=f' «{data["title"]}»' if data.get('title') else ''
+        return ('Событие'+title+' отменено.') if data.get('action')=='cancel' else ('Событие'+title+' перенесено'+(f' на {datetime.fromisoformat(data["time"]):%d.%m в %H:%M}' if data.get('time') else '')+'.')
+    if name=='set_event_reminder' and isinstance(data,dict):
+        minutes=data.get('reminder_minutes',0)
+        return f'Напоминание о событии: за {minutes} мин.' if minutes else 'Напоминание о событии отключено.'
+    if name=='change_recurrence' and isinstance(data,dict):
+        return 'Поручение повторяется '+REPEATS.get(data.get('recurrence'),'по новому правилу')+'.'
+    if name in ('save_diary_lesson','save_diary_homework') and isinstance(data,dict):
+        return label+(f": {data['subject']} ({data['day']})" if data.get('subject') and data.get('day') else '')+'.'
+    # Never serialize raw tool fields or IDs to the user. Known result types above
+    # carry the details; a legacy/unrecognized result gets a neutral summary.
     if isinstance(data,list):
-        if not data: return label+': нет записей.'
-        return label+':\n'+'\n'.join('• '+', '.join(str(v) for v in x.values()) if isinstance(x,dict) else '• '+str(x) for x in data)
-    return label+': '+json.dumps(data,ensure_ascii=False,default=str)
+        return label+': нет записей.' if not data else label+'.'
+    if isinstance(data,dict):
+        return label+'.'
+    return label+'.'
 
 
 def receipt_answer(results, reason=''):
     if any(n=='set_parent_alias' and isinstance(d,dict) and 'label' in d for n,d in results):
         results=[(n,d) for n,d in results if n!='get_parents']
-    lines=[render(name,data) for name,data in results]
+    lines=[]
+    for name,data in results:
+        text=render(name,data)
+        if lines and text.startswith('🛒 Добавлено:\n') and lines[-1].startswith('🛒 Добавлено:\n'):
+            lines[-1]+='\n'+text.removeprefix('🛒 Добавлено:\n')
+        else: lines.append(text)
     if reason: lines.append(reason)
     return '\n\n'.join(lines) or 'Не удалось завершить запрос. Уточните его или повторите позже.'

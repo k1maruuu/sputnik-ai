@@ -1,7 +1,9 @@
 from datetime import date, datetime
 import re
+import asyncio
 
-from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import BotCommand, BotCommandScopeChat, KeyboardButton, ReplyKeyboardMarkup
+from contextlib import suppress
 from aiogram.utils.formatting import Bold, Code, Italic, Text
 
 
@@ -38,6 +40,8 @@ def _keyboard(*rows, placeholder):
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text=label) for label in row] for row in rows],
         resize_keyboard=True,
+        is_persistent=True,
+        one_time_keyboard=False,
         input_field_placeholder=placeholder,
     )
 
@@ -64,17 +68,41 @@ JOIN_HELP = Text(
 )
 
 
-def help_screen(role, *, detailed=False):
-    examples = ('«Поручи Саше собрать портфель сегодня к 19:00»\n«Покажи отчёт за неделю»\n«Пригласи родителя»'
-                if role=='parent' else '«Какие уроки завтра?»\n«Объясни, что такое дробь»\n«Я собрал портфель»')
-    screen = Text(Bold('🛰️ Как пользоваться Спутником'), '\nНапишите обычным сообщением или пришлите голосовое.',
-                  '\n\n', Bold('Попробуйте написать'), '\n', examples,
-                  '\n\n«Добавь яблоки в покупки»\n«Напомни мне завтра в 8:00 взять форму»')
-    if detailed:
-        screen += Text('\n\n', Bold('Семейные дела'), '\n«Семейный календарь на завтра»\n«Покажи согласования»\n«Покажи учебники»',
-                       '\n\n', Bold('Вернуться к делу'), '\n«Продолжить»\n«Покажи мои планы»\n«Мои занятия»',
-                       '\n\n', Bold('Настройки'), '\n«Мой профиль»\n«Покажи уведомления»\n«Включи озвучивание»\n«Очисти историю чата»')
-    return screen
+COMMON_COMMANDS = (
+    ('start', 'Начать'), ('menu', 'Главное меню'), ('today', 'План на сегодня'),
+    ('schedule', 'Расписание на неделю'), ('tasks', 'Поручения'), ('shopping', 'Покупки'),
+    ('reminders', 'Напоминания'), ('weather', 'Погода'), ('notifications', 'Уведомления'),
+    ('approvals', 'Согласования календаря'), ('settings', 'Настройки'), ('voice', 'Переключить озвучивание'),
+    ('plans', 'Сохранённые планы'), ('resume', 'Продолжить просьбу'), ('pause', 'Отложить просьбу'),
+    ('cancel', 'Отменить просьбу'), ('forget', 'Очистить историю чата'), ('help', 'Список команд'),
+)
+ROLE_COMMANDS = {
+    'parent': (('children', 'Школьники'), ('reports', 'Отчёты'), ('invite', 'Пригласить школьника'),
+               ('invite_parent', 'Пригласить родителя'), ('invites', 'Активные приглашения'), ('books', 'Учебники')),
+    'child': (('done', 'Отметить поручение'), ('homework', 'Помощь с учёбой'),
+              ('study', 'Мои занятия'), ('parents', 'Мои родители')),
+}
+
+
+def commands_for(role=None, demo=False):
+    commands = COMMON_COMMANDS + ROLE_COMMANDS[role] if role in ROLE_COMMANDS else (
+        ('start', 'Начать'), ('help', 'Помощь'), ('menu', 'Главное меню'),
+    )
+    if demo and role!='child':
+        commands += (('demo', 'Демонстрационный режим'),)
+    return [BotCommand(command=command, description=description) for command, description in commands]
+
+
+async def sync_commands(message, role=None, demo=False):
+    # Menu setup is best effort; Telegram failure must not undo registration.
+    with suppress(Exception):
+        await asyncio.wait_for(message.bot.set_my_commands(commands_for(role, demo), scope=BotCommandScopeChat(chat_id=message.chat.id)),5)
+
+
+def help_screen(role, *, detailed=False, demo=False):
+    return Text(Bold('🛰️ Как пользоваться Спутником'), '\n\n', Bold('Доступные команды'), '\n',
+                '\n'.join(f'/{c.command} — {c.description}' for c in commands_for(role, demo)),
+                '\n\nТакже можно написать или отправить голосовое сообщение.')
 
 
 def agent_screen(text):
@@ -105,7 +133,7 @@ def _events(events, *, by_date=False):
 
     blocks = []
     last_day = None
-    for event in events:
+    for event in sorted(events, key=lambda x: x['time']):
         time = datetime.fromisoformat(event['time'])
         date_heading = Text(Bold(_day_label(time.date())), '\n') if by_date and time.date() != last_day else ''
         last_day = time.date()
@@ -113,11 +141,7 @@ def _events(events, *, by_date=False):
         if event.get('source'):
             details.append(event['source'])
         if event.get('child'): details.append(event['child'])
-        if event.get('author'): details.append('Создал(а): '+event['author'])
-        if 'id' in event:
-            details.append(f"№{event['id']}")
-        if 'diary_id' in event:
-            details.append(f"Дневник №{event['diary_id']}")
+
         end=datetime.fromisoformat(event['end_time']).strftime('%H:%M') if event.get('end_time') else None
         blocks.append(Text(date_heading, Bold(time.strftime('%H:%M')+('–'+end if end else '')), '  ', event['title'],
                            '\n', Italic(' · '.join(details))))
@@ -163,21 +187,15 @@ def tasks_screen(tasks):
     blocks = [Text(Bold(TASKS))]
     for task in tasks:
         due = datetime.fromisoformat(task['due']).strftime('%d.%m в %H:%M')
-        blocks.append(Text(Bold(task['description'] or 'Поручение'), '\nОт: '+task['author'] if task.get('author') else '', '\n', Italic(f"№{task['id']} · До {due} · {('На проверке' if task.get('status')=='done' else 'На доработке' if task.get('attempt') else 'В работе')}")))
+        blocks.append(Text(Bold(task['description'] or 'Поручение'), '\nОт: '+task['author'] if task.get('author') else '', '\n', Italic(f"До {due} · {('На проверке' if task.get('status')=='done' else 'На доработке' if task.get('attempt') else 'В работе')}")))
     return blocks
 
 
 def shopping_screen(items):
+    items = [item for item in items if not item['purchased']]
     if not items:
-        return [Text(Bold(SHOPPING), '\n\nСписок пуст. Напишите, что нужно купить.')]
-
-    blocks = [Text(Bold(SHOPPING))]
-    for purchased, label in ((False, 'Купить'), (True, 'Куплено')):
-        group = [item for item in items if item['purchased'] == purchased]
-        for index, item in enumerate(group):
-            heading = Text(Bold(label), '\n') if index == 0 else ''
-            blocks.append(Text(heading, '• ', item['title'], ' · '+item['author'] if item.get('author') else '', '  ', Italic(f"№{item['id']}")))
-    return blocks
+        return [Text(Bold(SHOPPING), '\n\nНет покупок. Напишите, что нужно купить.')]
+    return [Text(Bold(SHOPPING)), *[Text('• ', item['title']) for item in items]]
 
 
 def children_screen(children):
@@ -203,7 +221,8 @@ def action_screen(result):
         'approved': '✅ Запрос одобрен', 'rejected': 'Запрос отклонён',
         'commented': 'Комментарий сохранен, уведомление в очереди', 'expired': 'Срок согласования истёк', 'stale': 'Запрос устарел', 'pending': 'Ожидается согласование',
     }
-    return [Text(Bold(labels.get(result['status'],result['status'])), '\n', Italic(f"№{result['id']}"))]
+    return [Text(Bold(labels.get(result['status'], 'Действие обработано')),
+                 ': '+(result.get('description') or result.get('title')) if result.get('description') or result.get('title') else '')]
 
 
 def reports_screen(report):
@@ -216,7 +235,7 @@ def reports_screen(report):
     for task in report['tasks']:
         day = date.fromisoformat(task['day']).strftime('%d.%m.%Y')
         status = 'На доработке' if task['status']=='active' and task.get('attempt') else TASK_STATUSES.get(task['status'], task['status'])
-        blocks.append(Text(Bold(task['description'] or 'Поручение'), '\nОт: '+task['author'] if task.get('author') else '', '\n', Italic(f"№{task['id']} · {day} · {status}"),
+        blocks.append(Text(Bold(task['description'] or 'Поручение'), '\nОт: '+task['author'] if task.get('author') else '', '\n', Italic(f"{day} · {status}"),
                            '\nВыполнено: '+task['completed_at'] if task.get('completed_at') else '',
                            '\nПодтверждено: '+task['confirmed_at'] if task.get('confirmed_at') else '',
                            '\nКомментарий при подтверждении: '+task['comment'] if task['comment'] else ''))
@@ -233,7 +252,7 @@ def reports_screen(report):
         score = f" · Баллы {result['score']}/{result['max_score']}" if 'score' in result and 'max_score' in result else ''
         points = ', '.join(map(str, result.get('points', [])))
         blocks.append(Text(
-            Bold(session['topic'] or 'Учебная сессия'), '\n', Italic(f"№{session['id']} · {day}{score}"),
+            Bold(session['topic'] or 'Учебная сессия'), '\n', Italic(f"{day}{score}"),
             f'\nПредмет: {session.get("subject") or "не указан"}',
             f'\nИтог: {result["percent"]}%' if 'percent' in result else '',
             f'\nПо вопросам: {points}' if points else '', '\n' + result['feedback'] if result.get('feedback') else '',
@@ -264,12 +283,11 @@ def notifications_screen(rows,history=False):
            'calendar_request':'Запрос согласования','calendar_result':'Результат согласования',
            'calendar_reminder':'Календарное напоминание','personal_reminder':'Личное напоминание'}
     for n in rows:
-        blocks.append(Text(Bold(f"№{n['id']} · {labels.get(n['status'],n['status'])}"),
-                           '\n'+kinds.get(n.get('kind'),'Другое'),
-                           '\n'+re.sub(r'\n/approve \d+ или /reject \d+$','',n['text']), f"\nПопыток: {n['attempts']}",
+        blocks.append(Text(Bold(kinds.get(n.get('kind'),'Уведомление')),
+                           ' · '+labels.get(n['status'],'Неизвестный статус'),
+                           '\n'+re.sub(r'\n/approve \d+ или /reject \d+$','',n['text']),
                            '\nСоздано: '+n['created_at'] if n.get('created_at') else '',
                            '\nОтправлено: '+n['sent_at'] if n.get('sent_at') else '',
-                           '\nПоследняя попытка: '+n['last_attempt_at'] if n.get('last_attempt_at') else '',
                            '\nЗавершено: '+n['terminal_at'] if n.get('terminal_at') and not n.get('sent_at') else '',
-                           '\nНапишите «Повтори доставку №'+str(n['id'])+'».' if n['status']=='failed' and not history else ''))
+                           '\nМожно попросить повторить доставку этого уведомления.' if n['status']=='failed' and not history else ''))
     return blocks

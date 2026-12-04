@@ -19,6 +19,7 @@ from app.agent.graph import Agent
 from app.agent.operations import purge_journal
 from app.agent.state import purge_flows
 from app.bot.handlers import build_router
+from app.bot.views import commands_for
 from app.bot.history import outgoing_history
 from app.agent.history import purge_history
 from app.scheduler import tick, purge_notifications
@@ -101,7 +102,7 @@ async def main():
         await weather_client.start()
         await asyncio.wait_for(bot.delete_webhook(drop_pending_updates=False), 15)
         try:
-            await asyncio.wait_for(bot.delete_my_commands(),5)
+            await asyncio.wait_for(bot.set_my_commands(commands_for(demo=settings.demo_mode)),5)
         except Exception:
             obs.event('service.menu_update_failed')
         if stop.is_set(): return

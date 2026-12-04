@@ -4,6 +4,7 @@ from sqlalchemy import select, delete, or_
 from app.domain.models import Family,Task,TaskOccurrence,Event,EventChange,Notification,User,ReminderRule,ParentChildLink,now
 from app.domain.services import recover_task,enqueue,matches,finish_event_change
 from app import observability as obs
+from app.domain.reporting import notification_text
 
 
 async def event_visible(s,e,uid):
@@ -148,13 +149,13 @@ async def tick(sessions,bot,recovery_days=14,max_attempts=5):
                     if len(n.text)>3900: n.text=n.text[:3800]+'\n… Сводка сокращена. Полный план можно запросить в боте.'
                 if n.dedupe_key and n.dedupe_key.startswith('event-change:'):
                     from app.bot.keyboards import approval_keyboard
-                    await bot.send_message(n.recipient_id,n.text[:3900],reply_markup=approval_keyboard(int(n.dedupe_key.split(':')[1])))
+                    await bot.send_message(n.recipient_id,notification_text(n.text,n.kind)[:3900],reply_markup=approval_keyboard(int(n.dedupe_key.split(':')[1])))
                 elif n.dedupe_key and n.dedupe_key.startswith('done:'):
                     from app.bot.keyboards import task_review_keyboard
                     parts=n.dedupe_key.split(':')
-                    await bot.send_message(n.recipient_id,n.text[:3900],reply_markup=task_review_keyboard(int(parts[1]),int(parts[3]) if len(parts)==4 else 0))
+                    await bot.send_message(n.recipient_id,notification_text(n.text,n.kind)[:3900],reply_markup=task_review_keyboard(int(parts[1]),int(parts[3]) if len(parts)==4 else 0))
                 else:
-                    await bot.send_message(n.recipient_id,n.text[:3900])
+                    await bot.send_message(n.recipient_id,notification_text(n.text,n.kind)[:3900])
             except Exception as exc:
                 obs.NOTIFICATIONS.labels('attempt_failed').inc(); obs.ERRORS.labels('notification').inc()
                 obs.event('notification.failed',status='attempt_failed',attempt=cycle_attempts+1)

@@ -197,7 +197,7 @@ class Plans:
         pid,_,answer=rest.strip().partition(' ')
         if not pid:
             rows=await self.list(user,family)
-            if len(rows)!=1: return ('Укажите ID плана из /plans.','waiting')
+            if len(rows)!=1: return ('Выберите нужный план в разделе сохранённых просьб.','waiting')
             pid=rows[0].id
         return await self.advance(user,family,pid,lock_session,execute,command=command,answer=answer,control_rid=control_rid)
 

@@ -32,7 +32,7 @@ def telegram(monkeypatch, request):
     service = SimpleNamespace(
         rename_self=AsyncMock(),
         today=date(2026, 11, 30), f=family, tasks=AsyncMock(return_value=[]), shopping=AsyncMock(return_value=[]),
-        review_tasks=AsyncMock(return_value=[]), done=AsyncMock(return_value={'id':4,'status':'done'}), events=AsyncMock(return_value=[]), reports=AsyncMock(return_value={'tasks': [], 'homework': []}),
+        change_item=AsyncMock(), review_tasks=AsyncMock(return_value=[]), done=AsyncMock(return_value={'id':4,'status':'done'}), events=AsyncMock(return_value=[]), reports=AsyncMock(return_value={'tasks': [], 'homework': []}),
     )
     accounts = SimpleNamespace(register_parent=AsyncMock(), join=AsyncMock(return_value='child'))
     diary = SimpleNamespace(schedule=AsyncMock(return_value=[]))
@@ -49,7 +49,12 @@ def telegram(monkeypatch, request):
     monkeypatch.setattr(onboarding, 'Services', lambda *_: service)
     monkeypatch.setattr(handlers, 'weather', forecast)
     monkeypatch.setattr(Message, 'answer', answer)
-    monkeypatch.setattr(CallbackQuery,'answer',AsyncMock())
+    toast=AsyncMock(); edit=AsyncMock(); clear=AsyncMock(); commands=AsyncMock()
+    monkeypatch.setattr(CallbackQuery,'answer',toast)
+    monkeypatch.setattr(Bot,'edit_message_text',edit)
+    monkeypatch.setattr(Bot,'edit_message_reply_markup',clear)
+    monkeypatch.setattr(Message,'edit_reply_markup',clear)
+    monkeypatch.setattr(Bot,'set_my_commands',commands)
     settings = Settings(_env_file=None, default_city=family.city, timezone='Asia/Yakutsk')
     dispatcher = Dispatcher()
     redis = None
@@ -72,9 +77,9 @@ def telegram(monkeypatch, request):
         if not runs_agent: agent.run.assert_not_awaited()
         return answer.await_args_list
 
-    async def click(data, chat_id=1):
-        answer.reset_mock()
-        message=Message(message_id=7,date=datetime.now(timezone.utc),chat=Chat(id=chat_id,type='private'),from_user=TelegramUser(id=123456,is_bot=True,first_name='Bot'),text='Поручение')
+    async def click(data, chat_id=1, reply_markup=None):
+        answer.reset_mock(); toast.reset_mock(); edit.reset_mock(); clear.reset_mock()
+        message=Message(message_id=7,date=datetime.now(timezone.utc),chat=Chat(id=chat_id,type='private'),from_user=TelegramUser(id=123456,is_bot=True,first_name='Bot'),text='Поручение',reply_markup=reply_markup)
         callback=CallbackQuery(id='test',from_user=user,chat_instance='test',message=message,data=data)
         async with Bot('123456:test_token') as bot:
             await dispatcher.feed_update(bot,Update(update_id=2,callback_query=callback))
@@ -82,7 +87,7 @@ def telegram(monkeypatch, request):
         return answer.await_args_list
 
     return SimpleNamespace(send=send,click=click,state=state,service=service,accounts=accounts,diary=diary,
-                           forecast=forecast,agent=agent,redis=redis,session=session)
+                           forecast=forecast,agent=agent,redis=redis,session=session,toast=toast,edit=edit,clear=clear,commands=commands)
 
 
 @pytest.mark.parametrize('telegram', [True], indirect=True)
@@ -212,7 +217,7 @@ async def test_task_button_and_existing_command(telegram, text, target):
     reply, = await telegram.send(text)
     telegram.service.tasks.assert_awaited_once_with(target)
     assert 'Прочитать <главу> & записать вопросы' in reply.kwargs['text']
-    assert '№4 · До 30.11 в 19:00' in reply.kwargs['text']
+    assert 'До 30.11 в 19:00' in reply.kwargs['text'] and '№4' not in reply.kwargs['text']
     assert 'due:' not in reply.kwargs['text']
     assert reply.kwargs['parse_mode'] is None
     assert any(entity.type == 'bold' for entity in reply.kwargs['entities'])
@@ -277,7 +282,10 @@ async def test_shopping_groups_purchased_items(telegram):
         {'id': 1, 'title': 'Хлеб', 'purchased': True}, {'id': 2, 'title': 'Молоко', 'purchased': False},
     ]
     reply, = await telegram.send(views.SHOPPING)
-    assert 'Купить\n• Молоко  №2\n\nКуплено\n• Хлеб  №1' in reply.kwargs['text']
+    assert 'Молоко' in reply.kwargs['text'] and 'Хлеб' not in reply.kwargs['text'] and '№2' not in reply.kwargs['text']
+    buttons=[b for row in reply.kwargs['reply_markup'].inline_keyboard for b in row]
+    assert any(b.text=='✓ Молоко' and b.callback_data=='ui:buy:2' for b in buttons)
+    assert not any(b.callback_data=='ui:buy:1' for b in buttons)
 
 
 async def test_long_task_list_is_split_between_cards(telegram):
@@ -297,9 +305,14 @@ async def test_done_button_uses_callback_actor_and_version(telegram):
     telegram.service.tasks.return_value=[{'id':4,'description':'Тест','due':'2026-11-30T19:00:00+09:00','attempt':2}]
     reply,=await telegram.send('/done')
     assert any(b.callback_data=='ui:done:4:2' for row in reply.kwargs['reply_markup'].inline_keyboard for b in row)
-    reply,=await telegram.click('ui:done:4:2')
+    markup=reply.kwargs['reply_markup']
+    assert any('Тест' in b.text for row in markup.inline_keyboard for b in row if b.callback_data=='ui:done:4:2')
+    telegram.service.tasks.return_value=[]
+    assert not await telegram.click('ui:done:4:2',reply_markup=markup)
     telegram.service.done.assert_awaited_once_with(4,attempt=2)
-    assert 'выполнено' in reply.kwargs['text']
+    assert 'выполнено' in telegram.toast.await_args.args[0]
+    assert 'Нет активных поручений' in telegram.edit.await_args.kwargs['text']
+    assert not any(b.callback_data.startswith('ui:done:') for row in telegram.edit.await_args.kwargs['reply_markup'].inline_keyboard for b in row)
     await telegram.click('ui:done:4:2',chat_id=99)
     assert telegram.service.done.await_count==1
     await telegram.click('ui:done:4:bad')
@@ -311,3 +324,38 @@ def test_unicode_chunk_limit():
     chunks=list(handlers.split_message(text))
     assert ''.join(chunks)==text
     assert all(handlers.text_size(chunk)<=handlers.MESSAGE_LIMIT for chunk in chunks)
+
+
+@pytest.mark.parametrize('role',['parent','child'])
+async def test_help_commands_match_persistent_menu(telegram,role):
+    telegram.state.role=role
+    reply,=await telegram.send(views.HELP)
+    markup=reply.kwargs['reply_markup']
+    assert markup.is_persistent and not markup.one_time_keyboard
+    commands=telegram.commands.await_args.args[0]
+    assert telegram.commands.await_args.kwargs['scope'].chat_id==1
+    assert all('/'+c.command+' —' in reply.kwargs['text'] for c in commands)
+    assert ('reports' in {c.command for c in commands})==(role=='parent')
+    assert ('done' in {c.command for c in commands})==(role=='child')
+
+
+async def test_purchase_refreshes_existing_card_and_keeps_other_item(telegram):
+    telegram.state.role='child'
+    milk={'id':1,'title':'Молоко','purchased':False}
+    bread={'id':2,'title':'Хлеб','purchased':False}
+    telegram.service.shopping.return_value=[milk,bread]
+    reply,=await telegram.send('/shopping')
+    markup=reply.kwargs['reply_markup']
+    telegram.service.shopping.return_value=[dict(milk,purchased=True),bread]
+    assert not await telegram.click('ui:buy:1',reply_markup=markup)
+    telegram.service.change_item.assert_awaited_once_with(1,'buy')
+    updated=telegram.edit.await_args.kwargs
+    assert updated['message_id']==7 and 'Молоко' not in updated['text'] and 'Хлеб' in updated['text']
+    assert not any(b.callback_data=='ui:buy:1' for row in updated['reply_markup'].inline_keyboard for b in row)
+    telegram.service.shopping.return_value=[dict(milk,purchased=True),dict(bread,purchased=True)]
+    assert not await telegram.click('ui:buy:2',reply_markup=updated['reply_markup'])
+    assert 'Нет покупок' in telegram.edit.await_args.kwargs['text']
+
+
+def test_study_question_hides_internal_marker_only():
+    assert handlers.agent_reply_text('Вопрос 1 из 3\nУпражнение № 245\n[[study:question:99:1]]')=='Вопрос 1 из 3\nУпражнение № 245'

@@ -166,7 +166,7 @@ class Tutor:
         require(isinstance(answer,str) and 1<=len(answer.strip())<=2000,'Ответ должен содержать от 1 до 2000 символов.')
         answers=x.answers or []
         if 1<=number<=len(answers) and answers[number-1]==answer.strip(): return self.snapshot(x)
-        require(x.status=='QUESTIONING' and number==len(answers)+1 and number<=len(x.questions),'Вопрос устарел. Продолжите сессию командой /study_resume ID.')
+        require(x.status=='QUESTIONING' and number==len(answers)+1 and number<=len(x.questions),'Вопрос устарел. Откройте «Мои занятия» и продолжите нужную тему.')
         x.answers=[*answers,answer.strip()]
         if len(x.answers)==len(x.questions): x.status='EVALUATING'
         return self.snapshot(x)
@@ -190,7 +190,7 @@ class Tutor:
         parts=report_parts(x.topic,x.subject,x.completed_at.astimezone(ZoneInfo(svc.f.timezone)).isoformat(),x.questions,answers,x.result)
         for pid in await svc.parents():
             for i,part in enumerate(parts):
-                await enqueue(svc.s,pid,f'📚 Сессия №{x.id} · {i+1}/{len(parts)}\n'+part,key=f'homework:{x.id}:{pid}:{i}',kind='homework_report',child_id=svc.u.id)
+                await enqueue(svc.s,pid,f'📚 Итог занятия «{x.topic}» · {i+1}/{len(parts)}\n'+part,key=f'homework:{x.id}:{pid}:{i}',kind='homework_report',child_id=svc.u.id)
         return x.result
 
 

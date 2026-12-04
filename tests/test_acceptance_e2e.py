@@ -55,7 +55,7 @@ async def test_family_text_voice_delivery_and_restart(monkeypatch):
     )
     registry = Registry(PostgresDiaryProvider, None, settings)
     agent = Agent(llm, registry, sessions)
-    answer = AsyncMock()
+    answer = AsyncMock(return_value=SimpleNamespace(message_id=7))
     delivery = AsyncMock()
 
     async def download(_voice, destination):
@@ -63,7 +63,13 @@ async def test_family_text_voice_delivery_and_restart(monkeypatch):
         return destination
 
     monkeypatch.setattr(Message, "answer", answer)
-    monkeypatch.setattr(CallbackQuery, "answer", AsyncMock())
+    toast=AsyncMock()
+    monkeypatch.setattr(CallbackQuery, "answer", toast)
+    monkeypatch.setattr(Bot, "me", AsyncMock(return_value=SimpleNamespace(username="synthetic_bot")))
+    monkeypatch.setattr(Bot, "set_my_commands", AsyncMock())
+    monkeypatch.setattr(Bot, "edit_message_text", AsyncMock())
+    monkeypatch.setattr(Message, "edit_reply_markup", AsyncMock())
+    monkeypatch.setattr(Bot, "edit_message_reply_markup", AsyncMock())
     monkeypatch.setattr(Bot, "send_chat_action", AsyncMock())
     monkeypatch.setattr(Bot, "download", AsyncMock(side_effect=download))
     monkeypatch.setattr(Bot, "send_message", delivery)
@@ -101,19 +107,22 @@ async def test_family_text_voice_delivery_and_restart(monkeypatch):
                     data=callback,
                 ),
             )
-        answer.reset_mock()
+        answer.reset_mock(); toast.reset_mock()
         await dp.feed_update(bot, update)
-        assert answer.await_count, "Telegram handler must return a user-visible reply"
-        return "\n".join(str(c.kwargs.get("text", c.args[0] if c.args else "")) for c in answer.await_args_list)
+        replies=[str(c.kwargs.get("text", c.args[0] if c.args else "") or "") for c in [*answer.await_args_list,*toast.await_args_list]]
+        assert any(replies), "Telegram handler must return a user-visible reply or toast"
+        return "\n".join(filter(None,replies))
 
     try:
         async with Bot("123456:test_token") as bot:
             assert "Спутник" in await send(bot, parent, text="/start")
             assert "Семья создана" in await send(bot, parent, text="/register_parent Анна")
             invite = await send(bot, parent, text="/invite")
-            join = re.search(r"/join\s+\S+\s+6\s+<имя>", invite)
+            join = re.search(r"https://t.me/synthetic_bot\?start=(join_[A-Za-z0-9_-]{24})", invite)
             assert join
-            assert "Школьник" in await send(bot, child, text=join.group().replace("<имя>", "Саша"))
+            await send(bot, child, text="/start " + join[1])
+            await send(bot, child, text="Саша")
+            assert "Школьник" in await send(bot, child, text="6")
             day = datetime.now(ZoneInfo(settings.timezone)).date().isoformat()
             llm.chat.side_effect = [
                 call("create_task", {"description": "Собрать портфель", "day": day, "clock": "23:59"}, "create"),

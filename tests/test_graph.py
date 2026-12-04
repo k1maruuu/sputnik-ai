@@ -149,7 +149,7 @@ async def test_independent_mutations_two_calls(runtime,count):
     l.chat.side_effect=[combined,Message(content='Что-нибудь ещё добавить?')]
     s.execute.side_effect=[{'status':'success','data':{'title':title}} for title in products]
     answer,status=await a._loop(s,'Добавь '+', '.join(products),None)
-    assert status=='completed' and 'Что-нибудь ещё добавить?' in answer and 'Подтверждено сервером' in answer
+    assert status=='completed' and 'Что-нибудь ещё добавить?' not in answer and 'Подтверждено сервером' not in answer
     assert all(title in answer for title in products)
     assert s.execute.await_count==count and l.chat.await_count==2
     l.json.assert_not_awaited()
